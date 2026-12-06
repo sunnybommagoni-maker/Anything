@@ -37,11 +37,11 @@ function singleFileBundlePlugin(): Plugin {
 
       if (inlineCss) {
         const safeCss = inlineCss.replace(/<\/style/gi, "<\\/style");
-        html = html.replace("</head>", `  <style>\n${safeCss}\n    </style>\n  </head>`);
+        html = html.replace("</head>", () => `  <style>\n${safeCss}\n    </style>\n  </head>`);
       }
       if (inlineJs) {
         const safeJs = inlineJs.replace(/<\/script/gi, "<\\/script");
-        html = html.replace("</body>", `  <script>\n${safeJs}\n    </script>\n  </body>`);
+        html = html.replace("</body>", () => `  <script>\n${safeJs}\n    </script>\n  </body>`);
       }
 
       htmlAsset.source = html;
