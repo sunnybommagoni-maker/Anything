@@ -6,6 +6,7 @@ pub mod diagnostics;
 pub mod extensions;
 pub mod fs_adapter;
 pub mod history;
+pub mod nat_upnp;
 pub mod node;
 pub mod notifications;
 pub mod platform;
@@ -18,7 +19,8 @@ pub use extensions::{FolderSyncPlanner, RemoteBrowseGate};
 pub use fs_adapter::FileSystemAdapter;
 pub use history::{HistoryStatus, TransferHistory, TransferHistoryEntry};
 pub use node::{
-    AnythingNode, CoreEvent, IdentitySummary, IncomingTransferRequest, RemoteShareInfo,
+    allow_windows_firewall, check_windows_firewall, AnythingNode, CoreEvent, FirewallStatus,
+    IdentitySummary, IncomingTransferRequest, RemoteShareInfo,
 };
 pub use notifications::{AppNotification, NotificationKind, NotificationManager};
 pub use platform::{PlatformAdapter, PlatformCapabilitiesSummary};

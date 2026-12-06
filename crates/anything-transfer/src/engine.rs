@@ -25,8 +25,8 @@ use anything_security::{
 use crate::recovery::{TransferCheckpoint, TransferRecoveryStore, VerifiedChunkBitset};
 use crate::TransferError;
 
-const IO_HASH_BUF_LEN: usize = 256 * 1024;
-const CHECKPOINT_FLUSH_INTERVAL: u64 = 16;
+const IO_HASH_BUF_LEN: usize = 1024 * 1024;
+const CHECKPOINT_FLUSH_INTERVAL: u64 = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -93,14 +93,16 @@ pub struct PreparedOffer {
 /// Computes an adaptive chunk size bounded within `[MIN_CHUNK_SIZE, MAX_CHUNK_SIZE]`
 /// based on total transfer size and observed link latency.
 pub fn adaptive_chunk_size(total_bytes: u64, rtt_ms: Option<u32>) -> usize {
-    let base = if total_bytes < 4 * 1024 * 1024 {
-        128 * 1024
+    let base = if total_bytes < 2 * 1024 * 1024 {
+        256 * 1024
+    } else if total_bytes < 16 * 1024 * 1024 {
+        DEFAULT_CHUNK_SIZE
     } else if total_bytes < 128 * 1024 * 1024 {
-        DEFAULT_CHUNK_SIZE
-    } else if rtt_ms.unwrap_or(10) < 25 {
         1024 * 1024
+    } else if rtt_ms.unwrap_or(10) < 25 {
+        2 * 1024 * 1024
     } else {
-        DEFAULT_CHUNK_SIZE
+        1024 * 1024
     };
     base.clamp(MIN_CHUNK_SIZE, MAX_CHUNK_SIZE)
 }
@@ -421,6 +423,7 @@ where
 
         if !bitset.is_complete() && item.meta.chunk_count > 0 {
             let mut file = File::open(&item.source_path).await?;
+            let mut file_cursor = 0u64;
             let chunk_size = item.meta.chunk_size as u64;
 
             for chunk_idx in 0..item.meta.chunk_count {
@@ -468,8 +471,12 @@ where
 
                 let offset = chunk_idx * chunk_size;
                 let expected_len = (item.meta.size_bytes - offset).min(chunk_size) as usize;
-                file.seek(SeekFrom::Start(offset)).await?;
+                if file_cursor != offset {
+                    file.seek(SeekFrom::Start(offset)).await?;
+                    file_cursor = offset;
+                }
                 file.read_exact(&mut chunk_buf[..expected_len]).await?;
+                file_cursor += expected_len as u64;
 
                 let hash: [u8; 32] = *blake3::hash(&chunk_buf[..expected_len]).as_bytes();
                 let frame = ChunkFrame {

@@ -7,9 +7,10 @@ use tauri_plugin_notification::NotificationExt;
 use uuid::Uuid;
 
 use anything_core::{
+    allow_windows_firewall as core_allow_fw, check_windows_firewall as core_check_fw,
     AnythingConfig, AnythingNode, AppNotification, BrowserShareSummary, ClipboardEntry, CoreEvent,
-    DiagnosticsSnapshot, FileSystemAdapter, IdentitySummary, IncomingTransferRequest,
-    RemoteShareInfo, TransferHistoryEntry,
+    DiagnosticsSnapshot, FileSystemAdapter, FirewallStatus, IdentitySummary,
+    IncomingTransferRequest, RemoteShareInfo, TransferHistoryEntry,
 };
 use anything_device::DeviceRecord;
 use anything_protocol::Platform;
@@ -347,6 +348,32 @@ fn diagnostics(state: State<'_, AppState>) -> DiagnosticsSnapshot {
     state.node.diagnostics()
 }
 
+#[tauri::command]
+fn check_windows_firewall() -> FirewallStatus {
+    core_check_fw()
+}
+
+#[tauri::command]
+async fn allow_windows_firewall() -> Result<FirewallStatus, String> {
+    tokio::task::spawn_blocking(core_allow_fw)
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn test_remote_servers(
+    state: State<'_, AppState>,
+    relay_url: Option<String>,
+    signaling_url: Option<String>,
+) -> Result<String, String> {
+    state
+        .node
+        .test_remote_servers(relay_url, signaling_url)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 pub fn run() {
     let _ = tracing_subscriber::fmt().with_env_filter("info").try_init();
 
@@ -430,6 +457,9 @@ pub fn run() {
             get_config,
             update_config,
             diagnostics,
+            check_windows_firewall,
+            allow_windows_firewall,
+            test_remote_servers,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Anything Tauri desktop application");

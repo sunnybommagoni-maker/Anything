@@ -113,9 +113,10 @@ class NsdDiscoveryManager(
     ) {
         if (deviceId == localAnnouncement.device_id) return
         val cleanAddrs = addrs.map { it.trim() }.filter { it.isNotEmpty() && !it.startsWith("169.254.") }
+        val localPrefixes = localSubnetPrefixes()
         peersMap.compute(deviceId) { _, existing ->
             val merged = ((existing?.endpoints ?: emptySet()) + cleanAddrs)
-                .sortedBy { addrRank(it) }
+                .sortedBy { addrRank(it, localPrefixes) }
                 .toCollection(LinkedHashSet())
             DiscoveredPeer(
                 deviceId = deviceId,
@@ -171,11 +172,17 @@ class NsdDiscoveryManager(
                         val attrs = resolved.attributes
                         val devId = attrs["id"]?.decodeToString()
                         val host = resolved.host?.hostAddress
-                        if (devId != null && host != null) {
+                        val ipsTxt = attrs["ips"]?.decodeToString()
+                            ?.split(',')
+                            ?.map { it.trim() }
+                            ?.filter { it.isNotEmpty() }
+                            ?: emptyList()
+                        val combined = (ipsTxt + listOfNotNull(host?.let { "$it:${resolved.port}" })).distinct()
+                        if (devId != null && combined.isNotEmpty()) {
                             val name = attrs["name"]?.decodeToString() ?: resolved.serviceName
                             val plat = Platform.fromLossy(attrs["plat"]?.decodeToString())
                             val fp = attrs["fp"]?.decodeToString() ?: ""
-                            upsertPeer(devId, name, plat, fp, listOf("$host:${resolved.port}"), "NSD/mDNS")
+                            upsertPeer(devId, name, plat, fp, combined, "NSD/mDNS")
                         }
                     }
                 }
@@ -308,15 +315,39 @@ class NsdDiscoveryManager(
     }
 
     companion object {
-        private fun addrRank(addr: String): Int = when {
-            addr.startsWith("192.168.") || addr.startsWith("10.") -> 0
-            addr.startsWith("172.") -> 1
-            addr.startsWith("100.") -> 2
-            else -> 3
+        private fun localSubnetPrefixes(): Set<String> {
+            val out = LinkedHashSet<String>()
+            runCatching {
+                val ifaces = NetworkInterface.getNetworkInterfaces() ?: return@runCatching
+                for (iface in ifaces) {
+                    if (iface.isLoopback || !iface.isUp) continue
+                    for (addr in iface.inetAddresses) {
+                        if (addr is Inet4Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress) {
+                            val parts = (addr.hostAddress ?: continue).split('.')
+                            if (parts.size == 4) {
+                                out.add("${parts[0]}.${parts[1]}.${parts[2]}.")
+                            }
+                        }
+                    }
+                }
+            }
+            return out
+        }
+
+        private fun addrRank(addr: String, localPrefixes: Set<String> = emptySet()): Int {
+            val ip = addr.substringBeforeLast(':')
+            if (localPrefixes.any { ip.startsWith(it) }) return 0
+            return when {
+                ip.startsWith("192.168.") || ip.startsWith("10.") -> 2
+                ip.startsWith("172.") -> 3
+                ip.startsWith("100.") -> 4
+                else -> 6
+            }
         }
 
         fun localIpv4Addresses(port: Int): List<String> {
             val prioritized = mutableListOf<Pair<Int, String>>()
+            val prefixes = localSubnetPrefixes()
             runCatching {
                 val ifaces = NetworkInterface.getNetworkInterfaces() ?: return@runCatching
                 for (iface in ifaces) {
@@ -328,7 +359,7 @@ class NsdDiscoveryManager(
                             val host = addr.hostAddress ?: continue
                             val ep = "$host:$port"
                             val baseRank = if (isWifiOrHotspot) 0 else 10
-                            prioritized.add((baseRank + addrRank(ep)) to ep)
+                            prioritized.add((baseRank + addrRank(ep, prefixes)) to ep)
                         }
                     }
                 }

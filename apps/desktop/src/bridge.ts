@@ -10,6 +10,7 @@ import type {
   CoreEvent,
   DeviceRecord,
   DiagnosticsSnapshot,
+  FirewallStatus,
   IdentitySummary,
   IncomingTransferRequest,
   Platform,
@@ -77,6 +78,9 @@ export interface AnythingDesktopBridge {
   getConfig(): Promise<AnythingConfig>;
   updateConfig(updated: AnythingConfig): Promise<AnythingConfig>;
   diagnostics(): Promise<DiagnosticsSnapshot>;
+  checkWindowsFirewall(): Promise<FirewallStatus>;
+  allowWindowsFirewall(): Promise<FirewallStatus>;
+  testRemoteServers(relayUrl?: string | null, signalingUrl?: string | null): Promise<string>;
   pickFiles(): Promise<string[]>;
   pickFolder(): Promise<string[]>;
   pickSaveFolder(): Promise<string | null>;
@@ -134,6 +138,10 @@ export function createDesktopBridge(): AnythingDesktopBridge {
       getConfig: () => invoke("get_config"),
       updateConfig: (updated) => invoke("update_config", { updated }),
       diagnostics: () => invoke("diagnostics"),
+      checkWindowsFirewall: () => invoke("check_windows_firewall"),
+      allowWindowsFirewall: () => invoke("allow_windows_firewall"),
+      testRemoteServers: (relayUrl, signalingUrl) =>
+        invoke("test_remote_servers", { relayUrl: relayUrl ?? null, signalingUrl: signalingUrl ?? null }),
       pickFiles: async () => {
         const res = await openDialog({ multiple: true, directory: false });
         if (!res) return [];
@@ -175,6 +183,8 @@ export function createDesktopBridge(): AnythingDesktopBridge {
     enable_udp_beacon: true,
     enable_web_portal: true,
     web_portal_port: 48724,
+    enable_upnp: true,
+    host_personal_relay: false,
     relay_url: null,
     signaling_url: null,
     auto_accept_trusted: false,
@@ -199,6 +209,11 @@ export function createDesktopBridge(): AnythingDesktopBridge {
       fingerprint_short: "PREVIEW-ONLY-MODE",
       listen_port: 48720,
       local_addrs: ["127.0.0.1:48720"],
+      wan_ip: null,
+      upnp_mapped: false,
+      firewall_allowed: true,
+      personal_relay_url: null,
+      personal_signaling_url: null,
     }),
     createPairingQr: async () => ({
       qr_uri: "anything://pair?v=1&id=preview&name=AnythingPreview&plat=windows&fp=0000&addrs=127.0.0.1:48720&tid=preview&sec=cHJldmlldw&code=ANY-0000-PRVW&exp=1999999999999",
@@ -288,6 +303,19 @@ export function createDesktopBridge(): AnythingDesktopBridge {
       pending_recovery_count: 0,
       active_transfer_count: 0,
     }),
+    checkWindowsFirewall: async () => ({
+      supported: false,
+      allowed: true,
+      exe_path: "",
+      details: "Preview mode",
+    }),
+    allowWindowsFirewall: async () => ({
+      supported: false,
+      allowed: true,
+      exe_path: "",
+      details: "Preview mode",
+    }),
+    testRemoteServers: async () => "Preview mode: launch desktop app to test remote servers.",
     pickFiles: async () => [],
     pickFolder: async () => [],
     pickSaveFolder: async () => null,

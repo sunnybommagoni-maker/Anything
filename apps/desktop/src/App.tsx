@@ -13,7 +13,6 @@ import {
   History,
   Home,
   Laptop,
-  Link2,
   Moon,
   QrCode,
   Radio,
@@ -31,6 +30,7 @@ import {
   ConnectionDiagnostics,
   DeviceRecord,
   DiagnosticsSnapshot,
+  FirewallStatus,
   formatBytes,
   formatSpeed,
   formatTimestamp,
@@ -55,6 +55,7 @@ import {
   NotificationToast,
   PlatformIcon,
   QrCodeDisplay,
+  QrSvgBox,
   SettingRow,
   SettingsPanel,
   ToggleSwitch,
@@ -63,6 +64,62 @@ import {
 import type { AnythingDesktopBridge } from "./bridge";
 
 type NavTab = "home" | "transfers" | "devices" | "history" | "settings";
+
+const BrowserShareBox: React.FC<{
+  share: BrowserShareSummary;
+  selectedIdx: number;
+  onSelectIdx: (idx: number) => void;
+  onCopy: (url: string) => void;
+  firewallAllowed?: boolean;
+  label: string;
+}> = ({ share, selectedIdx, onSelectIdx, onCopy, firewallAllowed = true, label }) => {
+  const safeIdx = Math.min(selectedIdx, Math.max(0, share.urls.length - 1));
+  const activeUrl = share.urls[safeIdx] ?? share.urls[0];
+  if (!activeUrl) return null;
+
+  return (
+    <Card padding="14px" style={{ background: "var(--any-surface-muted)", display: "grid", gap: 10 }}>
+      <div style={{ display: "flex", gap: 14, alignItems: "center", flexWrap: "wrap" }}>
+        <QrSvgBox value={activeUrl} size={140} ariaLabel="Browser link QR code" />
+        <div style={{ flex: 1, minWidth: 200, display: "grid", gap: 8 }}>
+          <strong style={{ fontSize: 13 }}>{label}</strong>
+          <div style={{ fontSize: 12, color: "var(--any-text-secondary)" }}>
+            Scan this QR code with your phone camera or open the link in Chrome / Safari.
+          </div>
+          {share.urls.length > 1 && (
+            <label style={{ display: "grid", gap: 4, fontSize: 11.5, color: "var(--any-text-muted)" }}>
+              Network Address (if one link does not open, pick another):
+              <select
+                className="any-select"
+                value={safeIdx}
+                onChange={(e) => onSelectIdx(Number(e.target.value))}
+              >
+                {share.urls.map((u, idx) => (
+                  <option key={u} value={idx}>
+                    Link {idx + 1}: {u.replace(/^https?:\/\//, "").split("/")[0]}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+          <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+            <Button size="sm" variant="primary" onClick={() => onCopy(activeUrl)}>
+              <Copy size={12} /> Copy Link
+            </Button>
+            <span className="any-mono" style={{ fontSize: 11, wordBreak: "break-all" }}>
+              {activeUrl}
+            </span>
+          </div>
+          {!firewallAllowed && (
+            <div style={{ fontSize: 11.5, color: "var(--any-warning)" }}>
+              Windows Firewall is currently blocking incoming browser links — click "Fix Firewall Now" at the top of the app.
+            </div>
+          )}
+        </div>
+      </div>
+    </Card>
+  );
+};
 
 export const App: React.FC<{ bridge: AnythingDesktopBridge }> = ({ bridge }) => {
   const [tab, setTab] = useState<NavTab>("home");
@@ -100,6 +157,12 @@ export const App: React.FC<{ bridge: AnythingDesktopBridge }> = ({ bridge }) => 
   const [pingResult, setPingResult] = useState<ConnectionDiagnostics | null>(null);
   const [historyFilter, setHistoryFilter] = useState<"all" | "sender" | "receiver">("all");
   const [refreshing, setRefreshing] = useState(false);
+  const [firewallStatus, setFirewallStatus] = useState<FirewallStatus | null>(null);
+  const [browserUrlIdx, setBrowserUrlIdx] = useState(0);
+  const [remoteTestMsg, setRemoteTestMsg] = useState<string | null>(null);
+  const [testingRemote, setTestingRemote] = useState(false);
+  const [showTechDiag, setShowTechDiag] = useState(false);
+  const [showClipboardBox, setShowClipboardBox] = useState(false);
 
   const resolvedTheme = useMemo(() => {
     const pref: ThemePreference = config?.theme ?? "light";
@@ -116,7 +179,7 @@ export const App: React.FC<{ bridge: AnythingDesktopBridge }> = ({ bridge }) => 
 
   const refreshAll = useCallback(async () => {
     try {
-      const [id, devs, txs, reqs, hist, clips, cfg, diag, notifs] = await Promise.all([
+      const [id, devs, txs, reqs, hist, clips, cfg, diag, notifs, fw] = await Promise.all([
         bridge.getIdentity(),
         bridge.listDevices(),
         bridge.listTransfers(),
@@ -126,6 +189,7 @@ export const App: React.FC<{ bridge: AnythingDesktopBridge }> = ({ bridge }) => 
         bridge.getConfig(),
         bridge.diagnostics(),
         bridge.listNotifications(),
+        bridge.checkWindowsFirewall(),
       ]);
       setIdentity(id);
       setDevices(devs);
@@ -138,6 +202,7 @@ export const App: React.FC<{ bridge: AnythingDesktopBridge }> = ({ bridge }) => 
       setSaveDirOverride(cfg.download_dir);
       setDiagnostics(diag);
       setNotifications(notifs.slice(0, 6));
+      setFirewallStatus(fw);
     } catch (e) {
       setStatusBanner(String(e));
     }
@@ -286,8 +351,42 @@ export const App: React.FC<{ bridge: AnythingDesktopBridge }> = ({ bridge }) => 
     try {
       const summary = await bridge.createBrowserShareLink(paths, 1800);
       setBrowserShare(summary);
+      setBrowserUrlIdx(0);
     } catch (e) {
       setStatusBanner(String(e));
+    }
+  };
+
+  const handleFixFirewall = async () => {
+    try {
+      const fw = await bridge.allowWindowsFirewall();
+      setFirewallStatus(fw);
+      const id = await bridge.getIdentity();
+      setIdentity(id);
+      setStatusBanner(
+        fw.allowed
+          ? "Windows Firewall updated — phone-to-laptop & browser links are now allowed!"
+          : `Firewall notice: ${fw.details}`
+      );
+    } catch (e) {
+      setStatusBanner(String(e));
+    }
+  };
+
+  const handleTestRemoteServers = async () => {
+    if (!settingsDraft) return;
+    setTestingRemote(true);
+    setRemoteTestMsg(null);
+    try {
+      const msg = await bridge.testRemoteServers(
+        settingsDraft.relay_url,
+        settingsDraft.signaling_url
+      );
+      setRemoteTestMsg(msg);
+    } catch (e) {
+      setRemoteTestMsg(`Test failed: ${String(e)}`);
+    } finally {
+      setTestingRemote(false);
     }
   };
 
@@ -479,6 +578,30 @@ export const App: React.FC<{ bridge: AnythingDesktopBridge }> = ({ bridge }) => 
             </Card>
           )}
 
+          {bridge.isNative && ((firewallStatus?.supported && !firewallStatus.allowed) || identity?.firewall_allowed === false) && (
+            <Card
+              padding="11px 14px"
+              style={{
+                marginBottom: 14,
+                background: "var(--any-warning-soft)",
+                borderColor: "transparent",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 12,
+                flexWrap: "wrap",
+              }}
+            >
+              <div style={{ fontSize: 12.5 }}>
+                <strong>Windows Firewall may block phone-to-laptop sending &amp; Browser Links.</strong>{" "}
+                Click to allow incoming local and remote transfers automatically.
+              </div>
+              <Button size="sm" variant="primary" onClick={() => void handleFixFirewall()}>
+                <ShieldCheck size={14} /> Fix Firewall Now
+              </Button>
+            </Card>
+          )}
+
           {statusBanner && (
             <Card
               padding="10px 14px"
@@ -590,15 +713,20 @@ export const App: React.FC<{ bridge: AnythingDesktopBridge }> = ({ bridge }) => 
                     <Radio size={17} />
                     <h2 style={{ margin: 0, fontSize: 15.5, fontWeight: 700 }}>Nearby Devices</h2>
                   </div>
-                  <button
-                    type="button"
-                    className="any-btn any-btn--ghost any-btn--sm"
-                    style={{ color: "var(--any-accent)" }}
-                    onClick={() => void handleRefreshNearby()}
-                  >
-                    <RefreshCw size={14} className={refreshing ? "spin" : ""} />
-                    Refresh
-                  </button>
+                  <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                    <Button size="sm" variant="secondary" onClick={() => setConnectModalOpen(true)}>
+                      <QrCode size={13} /> Connect by Code / IP
+                    </Button>
+                    <button
+                      type="button"
+                      className="any-btn any-btn--ghost any-btn--sm"
+                      style={{ color: "var(--any-accent)" }}
+                      onClick={() => void handleRefreshNearby()}
+                    >
+                      <RefreshCw size={14} className={refreshing ? "spin" : ""} />
+                      Refresh
+                    </button>
+                  </div>
                 </div>
 
                 <Card padding="8px" style={{ display: "flex", flexDirection: "column", gap: 4 }}>
@@ -1046,32 +1174,86 @@ export const App: React.FC<{ bridge: AnythingDesktopBridge }> = ({ bridge }) => 
               </SettingsPanel>
 
               <SettingsPanel
-                title="Local Discovery, Remote Anywhere & Browser Share"
-                description="Works locally over mDNS/UDP and across the internet via Relay/Signaling or Browser Share links"
+                title="Wi-Fi, Long-Distance (Different Networks) & Browser Share"
+                description="Works automatically on same Wi-Fi, or across different networks using UPnP / Personal Server / Relay"
               >
                 <SettingRow
-                  label="Enable mDNS / DNS-SD Discovery"
+                  label="Windows Firewall Inbound Access"
+                  hint={
+                    firewallStatus?.allowed
+                      ? "Allowed — Mobile to Laptop transfers and Browser Links can connect"
+                      : "Blocked or not configured — phone cannot reach laptop directly without this rule"
+                  }
+                  control={
+                    firewallStatus?.allowed ? (
+                      <span className="any-badge any-badge--success">Allowed</span>
+                    ) : (
+                      <Button size="sm" variant="primary" onClick={() => void handleFixFirewall()}>
+                        Allow Windows Firewall
+                      </Button>
+                    )
+                  }
+                />
+                <SettingRow
+                  label="Auto-Forward Router Port (UPnP)"
+                  hint={
+                    identity?.wan_ip
+                      ? `External WAN IP detected: ${identity.wan_ip} (${identity.upnp_mapped ? "Port Mapped" : "Check router UPnP"})`
+                      : "Automatically opens a router port for long-distance direct connections when your router supports UPnP"
+                  }
                   control={
                     <ToggleSwitch
-                      checked={config.enable_mdns}
-                      label="Toggle mDNS"
-                      onChange={(v) => void handleApplyConfig({ ...settingsDraft, enable_mdns: v })}
+                      checked={Boolean(config.enable_upnp ?? true)}
+                      label="Toggle UPnP"
+                      onChange={(v) => void handleApplyConfig({ ...settingsDraft, enable_upnp: v })}
                     />
                   }
                 />
                 <SettingRow
-                  label="Enable Multi-Interface UDP LAN Beacon"
+                  label="Host Long-Distance Relay Server on This PC"
+                  hint={
+                    identity?.personal_relay_url
+                      ? `Live! Relay: ${identity.personal_relay_url} · Code Server: ${identity.personal_signaling_url ?? ""}`
+                      : "Turns this PC into a private relay/code server (ports 48722 & 48723) so phones can send from cellular/mobile data"
+                  }
                   control={
                     <ToggleSwitch
-                      checked={config.enable_udp_beacon}
-                      label="Toggle UDP beacon"
-                      onChange={(v) => void handleApplyConfig({ ...settingsDraft, enable_udp_beacon: v })}
+                      checked={Boolean(config.host_personal_relay)}
+                      label="Toggle Personal Server"
+                      onChange={(v) =>
+                        void handleApplyConfig({ ...settingsDraft, host_personal_relay: v })
+                      }
                     />
                   }
                 />
+                {identity?.personal_relay_url && (
+                  <SettingRow
+                    label="Your Long-Distance Server URLs (Paste into remote phone Settings)"
+                    control={
+                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          onClick={() => void copyText(identity.personal_relay_url!)}
+                        >
+                          <Copy size={12} /> Copy Relay URL
+                        </Button>
+                        {identity.personal_signaling_url && (
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            onClick={() => void copyText(identity.personal_signaling_url!)}
+                          >
+                            <Copy size={12} /> Copy Code URL
+                          </Button>
+                        )}
+                      </div>
+                    }
+                  />
+                )}
                 <SettingRow
                   label="Enable Browser Share Portal"
-                  hint={`Allows Chrome/Safari on iPhone, Android, macOS, or Linux to transfer via HTTP port ${identity?.web_portal_port ?? config.web_portal_port}`}
+                  hint={`Lets Chrome/Safari on iPhone, Android, or PC send/download files on HTTP port ${identity?.web_portal_port ?? config.web_portal_port}`}
                   control={
                     <ToggleSwitch
                       checked={config.enable_web_portal}
@@ -1081,12 +1263,12 @@ export const App: React.FC<{ bridge: AnythingDesktopBridge }> = ({ bridge }) => 
                   }
                 />
                 <SettingRow
-                  label="Remote Relay WebSocket URL (Send/Receive Anywhere)"
-                  hint="Set ws:// or wss:// to your anything-relay host for cross-network cellular/WAN encrypted transfers"
+                  label="Remote Relay Server URL (for different Wi-Fi / Mobile Data)"
+                  hint="Optional ws:// or wss:// address of your host PC or cloud anything-relay server"
                   control={
                     <input
                       className="any-input any-mono"
-                      placeholder="wss://relay.example.org:48722"
+                      placeholder="ws://YOUR-PUBLIC-IP:48722"
                       value={settingsDraft.relay_url ?? ""}
                       onChange={(e) =>
                         setSettingsDraft({
@@ -1098,24 +1280,41 @@ export const App: React.FC<{ bridge: AnythingDesktopBridge }> = ({ bridge }) => 
                   }
                 />
                 <SettingRow
-                  label="Signaling WebSocket URL (Short-Code Rendezvous)"
-                  hint="Allows publishing and resolving short pairing codes (ANY-XXXX-YYYY) from anywhere"
+                  label="Remote Code Server URL (Signaling)"
+                  hint="Optional ws:// or wss:// address to resolve short codes (ANY-XXXX-YYYY) across networks"
                   control={
-                    <input
-                      className="any-input any-mono"
-                      placeholder="wss://signal.example.org:48723"
-                      value={settingsDraft.signaling_url ?? ""}
-                      onChange={(e) =>
-                        setSettingsDraft({
-                          ...settingsDraft,
-                          signaling_url: e.target.value.trim() || null,
-                        })
-                      }
-                    />
+                    <div style={{ display: "grid", gap: 6 }}>
+                      <input
+                        className="any-input any-mono"
+                        placeholder="ws://YOUR-PUBLIC-IP:48723"
+                        value={settingsDraft.signaling_url ?? ""}
+                        onChange={(e) =>
+                          setSettingsDraft({
+                            ...settingsDraft,
+                            signaling_url: e.target.value.trim() || null,
+                          })
+                        }
+                      />
+                      <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          disabled={testingRemote}
+                          onClick={() => void handleTestRemoteServers()}
+                        >
+                          {testingRemote ? "Testing..." : "Test Remote Connection"}
+                        </Button>
+                        {remoteTestMsg && (
+                          <span style={{ fontSize: 12, color: "var(--any-text-secondary)" }}>
+                            {remoteTestMsg}
+                          </span>
+                        )}
+                      </div>
+                    </div>
                   }
                 />
                 <SettingRow
-                  label="Allow Auto-Accept from Explicitly Trusted Devices"
+                  label="Auto-Accept from Trusted Devices"
                   control={
                     <ToggleSwitch
                       checked={config.auto_accept_trusted}
@@ -1131,16 +1330,6 @@ export const App: React.FC<{ bridge: AnythingDesktopBridge }> = ({ bridge }) => 
                       checked={config.notifications_enabled}
                       label="Toggle notifications"
                       onChange={(v) => void handleApplyConfig({ ...settingsDraft, notifications_enabled: v })}
-                    />
-                  }
-                />
-                <SettingRow
-                  label="Start on Windows Login"
-                  control={
-                    <ToggleSwitch
-                      checked={config.start_on_boot}
-                      label="Toggle startup"
-                      onChange={(v) => void handleApplyConfig({ ...settingsDraft, start_on_boot: v })}
                     />
                   }
                 />
@@ -1163,10 +1352,18 @@ export const App: React.FC<{ bridge: AnythingDesktopBridge }> = ({ bridge }) => 
               </SettingsPanel>
 
               {diagnostics && (
-                <SettingsPanel title="Engine Diagnostics" description="Sanitized runtime state — contains zero private keys">
-                  <pre className="any-mono" style={{ margin: 0, fontSize: 11.5, overflowX: "auto" }}>
-                    {JSON.stringify(diagnostics, null, 2)}
-                  </pre>
+                <SettingsPanel
+                  title="Advanced Engine Diagnostics"
+                  description="For troubleshooting network interfaces and discovery state"
+                >
+                  <Button size="sm" variant="secondary" onClick={() => setShowTechDiag((v) => !v)}>
+                    {showTechDiag ? "Hide Technical Details" : "Show Technical Details"}
+                  </Button>
+                  {showTechDiag && (
+                    <pre className="any-mono" style={{ margin: "10px 0 0", fontSize: 11.5, overflowX: "auto" }}>
+                      {JSON.stringify(diagnostics, null, 2)}
+                    </pre>
+                  )}
                 </SettingsPanel>
               )}
 
@@ -1289,39 +1486,38 @@ export const App: React.FC<{ bridge: AnythingDesktopBridge }> = ({ bridge }) => 
           </div>
 
           {browserShare && browserShare.urls[0] && (
-            <Card padding="12px" style={{ background: "var(--any-surface-muted)" }}>
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                <strong style={{ fontSize: 13 }}>Browser Download & Upload Link</strong>
-                <Button size="sm" variant="secondary" onClick={() => void copyText(browserShare.urls[0])}>
-                  <Link2 size={12} /> Copy URL
-                </Button>
-              </div>
-              <div className="any-mono" style={{ fontSize: 11.5, marginTop: 6, wordBreak: "break-all" }}>
-                {browserShare.urls[0]}
-              </div>
-            </Card>
+            <BrowserShareBox
+              share={browserShare}
+              selectedIdx={browserUrlIdx}
+              onSelectIdx={setBrowserUrlIdx}
+              onCopy={(u) => void copyText(u)}
+              firewallAllowed={firewallStatus?.allowed ?? identity?.firewall_allowed ?? true}
+              label="Download Link for Any Browser"
+            />
           )}
 
-          <div style={{ borderTop: "1px solid var(--any-border)", paddingTop: 12 }}>
-            <div style={{ fontSize: 12.5, fontWeight: 600, marginBottom: 6, display: "flex", alignItems: "center", gap: 6 }}>
-              <Clipboard size={14} /> Send Clipboard / Text Snippet
-            </div>
-            <div style={{ display: "flex", gap: 8 }}>
-              <input
-                className="any-input"
-                placeholder="Paste text or link..."
-                value={clipText}
-                onChange={(e) => setClipText(e.target.value)}
-              />
-              <Button
-                size="sm"
-                variant="secondary"
-                disabled={!clipText.trim() || selectedRecipientIds.length === 0}
-                onClick={handleSendClipboard}
-              >
-                Push
-              </Button>
-            </div>
+          <div style={{ borderTop: "1px solid var(--any-border)", paddingTop: 10 }}>
+            <Button size="sm" variant="ghost" onClick={() => setShowClipboardBox((v) => !v)}>
+              <Clipboard size={14} /> {showClipboardBox ? "Hide Text Snippet" : "Send Quick Text / Link Instead"}
+            </Button>
+            {showClipboardBox && (
+              <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
+                <input
+                  className="any-input"
+                  placeholder="Type or paste text to send..."
+                  value={clipText}
+                  onChange={(e) => setClipText(e.target.value)}
+                />
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={!clipText.trim() || selectedRecipientIds.length === 0}
+                  onClick={handleSendClipboard}
+                >
+                  Send Text
+                </Button>
+              </div>
+            )}
           </div>
         </div>
       </Modal>
@@ -1410,13 +1606,14 @@ export const App: React.FC<{ bridge: AnythingDesktopBridge }> = ({ bridge }) => 
                 onRefresh={openReceiveModal}
               />
               <div style={{ display: "flex", gap: 8, justifyContent: "center", flexWrap: "wrap" }}>
-                <span className="any-badge">Local Wi-Fi Ready</span>
-                <span className={`any-badge ${pairingInfo.has_relay ? "any-badge--success" : ""}`}>
-                  {pairingInfo.has_relay ? "Remote Relay Enabled" : "Configure Relay URL in Settings for WAN"}
+                <span className="any-badge">Wi-Fi Ready</span>
+                <span className={`any-badge ${pairingInfo.has_relay || identity?.upnp_mapped ? "any-badge--success" : ""}`}>
+                  {pairingInfo.has_relay
+                    ? "Long-Distance Relay Ready"
+                    : identity?.upnp_mapped
+                      ? "Direct WAN Ready (UPnP)"
+                      : "Same Wi-Fi (Enable Server in Settings for Different Wi-Fi)"}
                 </span>
-                {pairingInfo.registered_with_signaling && (
-                  <span className="any-badge any-badge--success">Short Code Live on Signaling</span>
-                )}
               </div>
             </>
           )}
@@ -1427,64 +1624,61 @@ export const App: React.FC<{ bridge: AnythingDesktopBridge }> = ({ bridge }) => 
               variant="secondary"
               onClick={() => void handleCreateBrowserShare([])}
             >
-              <Globe size={14} /> Receive from Any Browser (Phone / PC without App)
+              <Globe size={14} /> Receive from Any Browser (Show QR Link)
             </Button>
             {browserShare && browserShare.urls[0] && (
-              <Card padding="12px" style={{ background: "var(--any-surface-muted)" }}>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                  <strong style={{ fontSize: 12.5 }}>Open this link in any browser to send files here:</strong>
-                  <Button size="sm" variant="secondary" onClick={() => void copyText(browserShare.urls[0])}>
-                    <Copy size={12} /> Copy
-                  </Button>
-                </div>
-                <div className="any-mono" style={{ fontSize: 11.5, marginTop: 6, wordBreak: "break-all" }}>
-                  {browserShare.urls[0]}
-                </div>
-              </Card>
+              <BrowserShareBox
+                share={browserShare}
+                selectedIdx={browserUrlIdx}
+                onSelectIdx={setBrowserUrlIdx}
+                onCopy={(u) => void copyText(u)}
+                firewallAllowed={firewallStatus?.allowed ?? identity?.firewall_allowed ?? true}
+                label="Upload Files from Phone / PC Browser"
+              />
             )}
           </div>
         </div>
       </Modal>
 
-      {/* CONNECT / PAIR MODAL (single dedicated place for Short Code, URI, Manual IP) */}
+      {/* CONNECT / PAIR MODAL */}
       <Modal
         open={connectModalOpen}
-        title="Connect or Pair Device"
-        subtitle="Pair across Wi-Fi or the internet using a Short Code, QR URI, or IP/Domain endpoint"
+        title="Connect to Another Device"
+        subtitle="Enter the other device's short code, QR link, or Wi-Fi IP address"
         onClose={() => setConnectModalOpen(false)}
       >
         <div style={{ display: "grid", gap: 16 }}>
           <div>
             <label style={{ display: "block", fontSize: 12.5, fontWeight: 600, marginBottom: 6 }}>
-              Enter Short Code (`ANY-XXXX-YYYY`) or Pairing URI (`anything://pair?...`)
+              1. Enter Short Code (ANY-XXXX-YYYY) or Paste QR Link
             </label>
             <div style={{ display: "flex", gap: 8 }}>
               <input
                 className="any-input"
-                placeholder="ANY-XXXX-YYYY or anything://pair?v=1&..."
+                placeholder="ANY-XXXX-YYYY or anything://pair?..."
                 value={pairCodeInput}
                 onChange={(e) => setPairCodeInput(e.target.value)}
               />
               <Button variant="primary" onClick={handlePairCodeOrUri}>
-                Pair
+                Connect
               </Button>
             </div>
           </div>
 
           <div style={{ borderTop: "1px solid var(--any-border)", paddingTop: 12 }}>
             <div style={{ fontSize: 12.5, fontWeight: 600, marginBottom: 8 }}>
-              Or Connect by IP / Tailscale / Port-Forwarded Address
+              2. Or Connect Directly by Wi-Fi IP Address
             </div>
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
               <input
                 className="any-input"
-                placeholder="192.168.1.42 or host:48720"
+                placeholder="Example: 192.168.1.42"
                 value={manualAddr}
                 onChange={(e) => setManualAddr(e.target.value)}
               />
               <input
                 className="any-input"
-                placeholder="Device Name"
+                placeholder="Device Name (e.g. Pixel 8)"
                 value={manualName}
                 onChange={(e) => setManualName(e.target.value)}
               />
@@ -1502,7 +1696,7 @@ export const App: React.FC<{ bridge: AnythingDesktopBridge }> = ({ bridge }) => 
                 <option value="ios">iOS</option>
               </select>
               <Button variant="secondary" onClick={handleManualAdd}>
-                Add Peer
+                Add Device
               </Button>
             </div>
           </div>

@@ -22,6 +22,7 @@ pub struct SessionMetadata {
     pub peer_platform: Platform,
     pub peer_public_key: [u8; 32],
     pub peer_fingerprint_hex: String,
+    pub peer_listen_port: Option<u16>,
     pub sas_code: String,
     pub paired_via_token: bool,
     pub is_trusted: bool,
@@ -162,7 +163,7 @@ where
     }
 
     async fn send_raw_encrypted(&mut self, plain: &[u8]) -> Result<(), SecurityError> {
-        encrypt_and_write_packet(&mut self.stream, &mut self.tx, plain).await
+        encrypt_and_write_packet(&mut self.stream, &mut self.tx, plain, true).await
     }
 }
 
@@ -181,12 +182,12 @@ where
 {
     pub async fn send_control(&mut self, msg: &ControlMessage) -> Result<(), SecurityError> {
         let plain = encode_control_packet(msg)?;
-        encrypt_and_write_packet(&mut self.writer, &mut self.tx, &plain).await
+        encrypt_and_write_packet(&mut self.writer, &mut self.tx, &plain, true).await
     }
 
     pub async fn send_chunk(&mut self, chunk: &ChunkFrame) -> Result<(), SecurityError> {
         let plain = encode_chunk_packet(chunk)?;
-        encrypt_and_write_packet(&mut self.writer, &mut self.tx, &plain).await
+        encrypt_and_write_packet(&mut self.writer, &mut self.tx, &plain, false).await
     }
 
     pub async fn shutdown(&mut self) -> Result<(), SecurityError> {
@@ -199,6 +200,7 @@ async fn encrypt_and_write_packet<W: AsyncWrite + Unpin>(
     writer: &mut W,
     tx: &mut AeadCipherHalf,
     plain: &[u8],
+    flush: bool,
 ) -> Result<(), SecurityError> {
     let ct = tx.encrypt(plain)?;
     if ct.len() > MAX_FRAME_SIZE + 64 {
@@ -210,9 +212,13 @@ async fn encrypt_and_write_packet<W: AsyncWrite + Unpin>(
         ));
     }
     let len = ct.len() as u32;
-    writer.write_all(&len.to_be_bytes()).await?;
-    writer.write_all(&ct).await?;
-    writer.flush().await?;
+    let mut frame = Vec::with_capacity(4 + ct.len());
+    frame.extend_from_slice(&len.to_be_bytes());
+    frame.extend_from_slice(&ct);
+    writer.write_all(&frame).await?;
+    if flush {
+        writer.flush().await?;
+    }
     Ok(())
 }
 

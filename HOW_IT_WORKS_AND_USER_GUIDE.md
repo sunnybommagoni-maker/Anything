@@ -44,18 +44,18 @@ Pre-built deliverables in [`releases/`](releases/) allow immediate installation 
 
 Use this mode whenever both devices are on the same Wi-Fi router, Ethernet LAN, or mobile hotspot. **Nothing ever leaves your local network.**
 
-### Desktop (`anything-desktop.exe`) → Desktop or Android
-1. Open **Anything** on both devices.
-2. Within 1–3 seconds, nearby devices appear under **Nearby Devices** via mDNS (`_anything._tcp.local.`) and per-interface UDP broadcast (`48721`). Click **Refresh** if you just joined the network.
-3. Click **Send** (or drag files/folders directly onto the **Drag & drop files here to send** box).
-4. Choose **Browse Files** or **Browse Folder**, optionally type a quick text snippet, pick one or more destination devices, and click **Start Encrypted Transfer**.
-5. On the receiving device, open **Receive** (or the incoming notification prompt), verify the **SAS verification code**, and click **Accept**.
-6. Saved files go to `Downloads/Anything` by default (customizable in **Settings → Identity & Storage**).
+### Desktop (`anything-desktop.exe`) ↔ Android (`anything-android-signed.apk`) or Desktop
+1. Open **Anything** on both devices (make sure both are on the same Wi-Fi, or hotspot).
+2. **Important on Windows first launch:** If a yellow banner appears at the top saying **Windows Firewall may block phone-to-laptop sending & Browser Links**, click **Fix Firewall Now** and approve the Windows UAC prompt. That lets your Android phone send files *to* your laptop AND open Desktop Browser Links on ports `48720`/`48724`.
+3. Within 1–3 seconds, nearby devices appear under **Nearby Devices** via mDNS (with multi-IP subnet matching) and per-interface UDP broadcast (`48721`). Click **Refresh** if you just joined Wi-Fi, or **Connect by Code / IP** if multicast is restricted.
+4. To send: click **Send** (or drag files/folders onto the drop box), choose files/folders, pick destination device(s), and click **Start Transfer**.
+5. To receive: click **Accept & Save** on the automatic **Incoming Transfer Request** popup (Desktop opens **Receive**, Android pops up a direct confirmation dialog).
+6. Saved files go to `Downloads/Anything` by default (customizable in Desktop **Settings → Identity & Storage**; on Android via `MediaStore` Scoped Storage).
 
-### Android (`anything-android-signed.apk`) → Any Device
-- **From inside Anything:** Tap **Send**, tap **Pick Files** or **Pick Folder**, select the recipient device, and tap **Start Encrypted Transfer**.
+### Android (`anything-android-signed.apk`) → Laptop or Phone
+- **From inside Anything:** Tap **Send**, tap **Pick Files** or **Pick Folder**, select your Laptop or phone, and tap **Start Encrypted Transfer**.
 - **From Android Share Sheet (any app):** In Photos, Files, WhatsApp, or Chrome, tap **Share → Send with Anything** (`ShareReceiverActivity` supports single files, multiple files, and shared text).
-- **Accepting transfers:** Tap **Receive** or check pending prompts on screen, verify the sender name and **SAS code**, and tap **Accept**. Android saves received files into public **`Downloads/Anything`** via `MediaStore` Scoped Storage (visible immediately in any Android Files app).
+- **Live speed & one-tap receive:** **Transfers** displays live MB/s progress, and incoming offers pop up immediately for **Accept & Save** / **Decline**.
 
 ---
 
@@ -74,44 +74,38 @@ If multicast/broadcast discovery is blocked (e.g., guest Wi-Fi isolation, VPN, o
 
 ## 3. Sharing with Any Browser (iPhone, iPad, Mac, Linux, Chromebook)
 
-Desktop includes an embedded streaming HTTP portal (`WebPortalServer`, default port `48724`) so **any device with a web browser can download or upload files directly**:
+Desktop includes an embedded streaming HTTP portal (`WebPortalServer`, default port `48724`, with `512 KiB` streaming buffers, CORS support, and HTTP `Range` requests for video seeking/resuming) so **any device with a web browser can download or upload files directly**:
 
-1. On **Desktop**, open **Send** (or click **Browser Link** on Home).
-2. Optionally pick the files/folders you want the browser device to download.
-3. Click **Create Browser Share Link**.
-4. Share the generated URL or scan its QR code from iPhone Safari, macOS, Linux, or any browser on your network.
-5. From that browser page, the other person can:
-   - Stream/download every shared file directly with zero RAM buffering.
-   - Click **Choose Files to Send** to upload files right back into your Desktop `Downloads/Anything` folder.
-   - Send quick text snippets or links straight into your Desktop **Clipboard Inbox**.
+1. Make sure Windows Firewall inbound access is allowed (click **Fix Firewall Now** if prompted in the yellow top banner).
+2. On **Desktop**, open **Send** (select files, then click **Browser Link**) OR open **Receive → Receive from Any Browser**.
+3. Desktop displays a **scannable QR Code** for the Browser Link plus a **Network Address dropdown** if your laptop has multiple network adapters (for example Ethernet + Wi-Fi — pick another link in the dropdown if the first IP isn't on the same Wi-Fi subnet as your phone).
+4. Scan the QR code with iPhone Camera / Android Camera or copy the link into Safari/Chrome to:
+   - Download shared files directly at full LAN speed.
+   - Upload files right back into your Desktop `Downloads/Anything` folder.
+   - Send quick text snippets or links straight into Desktop.
 
 ---
 
 ## 4. Sending to Anyone From Anywhere (Across Different Networks / Internet)
 
-To connect devices across separate home Wi-Fi networks, mobile 4G/5G cellular data, and strict NATs:
+To connect devices across separate home Wi-Fi networks or mobile 4G/5G cellular data:
 
-### Option A: Encrypted Relay + Signaling Short Codes (Desktop ↔ Desktop / Android / CLI)
-1. Start (or host on any VPS/Cloud VM) the included signaling & relay servers behind TLS (`wss://` recommended in production, or `ws://` for testing):
-   ```powershell
-   # Signaling server (default 0.0.0.0:48723, override via ANYTHING_SIGNALING_BIND)
-   .\releases\windows\anything-signaling.exe
+### Option A: 1-Click UPnP & Personal Long-Distance Server (Zero Cloud Cost)
+1. In **Desktop Settings**:
+   - **Auto-Forward Router Port (UPnP)** is enabled by default and automatically attempts to map ports on UPnP-compatible routers while filtering out RFC1918 and CGNAT (`100.64.0.0/10`) addresses.
+   - Enable **Host Long-Distance Relay Server on This PC** to start the built-in relay (`:48722`) and code server (`:48723`) right inside Anything without launching extra `.exe` files, then copy your **Personal Relay URL** and **Code URL** (`ws://<WAN-IP>:48722` / `:48723`).
+2. Or deploy [`anything-signaling.exe`](releases/windows/anything-signaling.exe) and [`anything-relay.exe`](releases/windows/anything-relay.exe) on any public VPS behind TLS (`wss://`).
+3. On **both** sender and receiver apps (Desktop **Settings** or Android **Settings**):
+   - Paste the **Remote Relay Server URL** (`wss://...` or `ws://...`) and **Remote Code Server URL**.
+   - Click **Test Remote Connection** / **Test Connection** to verify both servers are reachable immediately, then **Save & Apply Settings**.
+4. Receiver opens **Receive** (generates `ANY-XXXX-XXXX`), and Sender pastes that short code or scans the QR in **Connect** to pair and stream end-to-end encrypted chunks (`ChaCha20-Poly1305` — relays never see keys or file contents).
 
-   # Encrypted-tunnel relay server (default 0.0.0.0:48722, override via ANYTHING_RELAY_BIND)
-   .\releases\windows\anything-relay.exe
-   ```
-2. On **both** sender and receiver apps (Desktop **Settings** or Android **Settings**):
-   - Set **Remote Relay WebSocket URL** (e.g., `wss://relay.yourdomain.com` or `ws://<server-ip>:48722`).
-   - Set **Signaling WebSocket URL** (e.g., `wss://signal.yourdomain.com` or `ws://<server-ip>:48723`).
-   - Click **Save & Apply Settings**. Both apps immediately register a persistent encrypted **Relay Inbox** (`device:<device_id>`).
-3. Receiver clicks **Receive** (or **Create Remote Share**): the app generates a short code (e.g., `ANY-7K4M-9P2Q`) and registers its temporary public handshake + relay room with the Signaling Server.
-4. Sender opens **Connect / Pair**, enters the short code `ANY-7K4M-9P2Q`, pairs, and sends files as normal. **The relay server only forwards opaque ChaCha20-Poly1305 ciphertext — it cannot inspect keys or file bytes.**
-
-### Option B: Anywhere Browser-to-Browser WebRTC (`apps/web`)
-1. Host [`releases/web/`](releases/web/) on any static web server (HTTPS/localhost) and run `anything-signaling.exe`.
-2. Open **Anything Web** in Browser A, verify the Signaling WebSocket URL, expand **Optional TURN Relay** if behind strict corporate/carrier NATs, and click **Join Room**.
-3. Click **Copy Share URL** (copies `https://your-host/?room=ANY-...&sig=wss://...`) or scan the generated QR code on Browser B (auto-joins the room automatically).
-4. Drop files or folders — browser peers negotiate a DTLS-encrypted WebRTC DataChannel directly (`STUN` / `TURN`) and verify chunks via SHA-256 before presenting **Save** links.
+### Option B: Browser-to-Browser WebRTC (`apps/web` / `releases/web/`)
+1. **Direct Code (No Server Needed):** Open `releases/web/` (or hosted static page) in two browsers anywhere:
+   - Starter clicks **1. Create Offer Code** (`ANYWEB1:...`) and sends it to the other person (WhatsApp/chat/email).
+   - Receiver chooses **Direct Code**, pastes the Offer Code, clicks **Create Answer**, and sends back the Answer Code.
+   - Starter pastes the Answer Code and clicks **Connect** -> encrypted WebRTC P2P DataChannel opens with **zero signaling server required**.
+2. **Room Server Mode:** Switch to **Room Server**, set a Signaling URL (plus optional TURN server under strict carrier NATs), click **Join Room**, and share the `?room=&sig=` link or QR code.
 
 ---
 
@@ -171,7 +165,7 @@ anything-cli.exe diagnostics
                                      v
 +---------------------------------------------------------------------------+
 |                 Bounded-Memory Streaming Transfer Engine                  |
-|  512 KiB Chunks · Single-Pass BLAKE3 · .anything.part Crash Bitset Resume |
+|  1-2 MiB Chunks · Single-Pass BLAKE3 · .anything.part Crash Bitset Resume  |
 |  Receiver ACK Verification · Traversal & Windows Reserved Name Sanitizer  |
 +---------------------------------------------------------------------------+
 ```
@@ -183,10 +177,10 @@ anything-cli.exe diagnostics
 | [`anything-protocol`](crates/anything-protocol/) | `ANY1` wire framing (`1`-byte control JSON vs zero-base64 `2`-byte binary chunks), `anything://pair` QR URI codec, short code normalizer, and strict path safety validator. |
 | [`anything-security`](crates/anything-security/) | Persistent `Ed25519` device identity, `X25519` ephemeral key exchange, `HKDF-SHA256` directional key derivation, `ChaCha20-Poly1305` AEAD encrypted stream (`AsyncRead`/`AsyncWrite`) with monotonic nonces, `SAS` verification code, single-use `PairingTokenManager` replay guard, key-pinned `TrustStore`, and `resolve_safe_destination` symlink/traversal blocker. |
 | [`anything-device`](crates/anything-device/) | Unified `DeviceManager` deduplicating peers across mDNS, UDP beacon, QR, manual, and signaling endpoints, APIPA filtering (`169.254.*`), and smart LAN endpoint ranking. |
-| [`anything-discovery`](crates/anything-discovery/) | Cross-platform `mdns-sd` (`_anything._tcp.local.`) advertiser/browser + per-interface subnet-directed UDP broadcast beacons (`48721`) with virtual-adapter deprioritization (Hyper-V/WSL/Docker/VPN). |
-| [`anything-transport`](crates/anything-transport/) | Ranked connection engine (`DirectLan` → `DirectPeerToPeer` → `NatTraversalP2p` → `TurnRelay`), automatic `ws://`/`wss://` (`rustls-tls-native-roots`) `RelayClient` with async `OutQueue` + `Waker` backpressure (`RelayTunnelStream`), and `SignalingClient`. |
-| [`anything-transfer`](crates/anything-transfer/) | Async bounded-memory streaming chunk engine (`512 KiB` default chunks), recursive folder tree sender, single-pass `BLAKE3` per-chunk + whole-file verification, explicit receiver completion ACKs, pause/resume/cancel control watches, priority scheduling, and `.anything.part` + atomic verified-chunk bitset recovery. |
-| [`anything-core`](crates/anything-core/) | Central 17-module `AnythingNode` coordinator: ephemeral bind fallback (`0.0.0.0:0` when `:48720` is busy), persistent Relay Inbox listener, `WebPortalServer` HTTP bridge, permission-gated clipboard sharing, persistent JSON history, notifications, diagnostics, live settings reload, and Windows startup toggle. |
+| [`anything-discovery`](crates/anything-discovery/) | Cross-platform `mdns-sd` (`_anything._tcp.local.` publishing full `"ips"` TXT lists) + per-interface subnet-directed UDP broadcast beacons (`48721`) with virtual-adapter deprioritization. |
+| [`anything-transport`](crates/anything-transport/) | Ranked connection engine (`DirectLan` → `DirectPeerToPeer` → `NatTraversalP2p` → `TurnRelay`), automatic `ws://`/`wss://` (`rustls-tls-native-roots`) `RelayClient` with 256-slot async `OutQueue` + 15s keepalives, and `SignalingClient`. |
+| [`anything-transfer`](crates/anything-transfer/) | Async bounded-memory streaming chunk engine (coalesced AEAD frames, adaptive up to `2 MiB` chunks, batched checkpoints), recursive folder sender, single-pass `BLAKE3`, pause/resume/cancel, and `.anything.part` recovery. |
+| [`anything-core`](crates/anything-core/) | Central 17-module `AnythingNode` coordinator: ephemeral bind fallback, UPnP-IGD port mapper (`nat_upnp`), optional in-process Relay/Signaling host, Windows Firewall helper, persistent Relay Inbox, `WebPortalServer` (`512 KiB` streaming + HTTP `Range`), and clipboard/history/diagnostics. |
 | [`anything-ffi`](crates/anything-ffi/) | C-ABI bindings exporting device identity, pairing URI parsing, and path sanitization for iOS/macOS Swift or native callers. |
 | [`services/signaling`](services/signaling/) | Rate-limited WebSocket signaling server supporting WebRTC SDP/ICE room brokering and TTL short-code (`ANY-XXXX-XXXX`) rendezvous. |
 | [`services/relay`](services/relay/) | Rate-limited WebSocket room relay piping opaque AEAD frames between initiator and responder with stale-role replacement. |

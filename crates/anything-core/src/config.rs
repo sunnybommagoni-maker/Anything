@@ -41,6 +41,10 @@ pub struct AnythingConfig {
     pub enable_web_portal: bool,
     #[serde(default = "default_web_portal_port")]
     pub web_portal_port: u16,
+    #[serde(default = "default_true")]
+    pub enable_upnp: bool,
+    #[serde(default)]
+    pub host_personal_relay: bool,
     #[serde(default)]
     pub relay_url: Option<String>,
     #[serde(default)]
@@ -79,6 +83,8 @@ impl AnythingConfig {
             enable_udp_beacon: true,
             enable_web_portal: true,
             web_portal_port: default_web_portal_port(),
+            enable_upnp: true,
+            host_personal_relay: false,
             relay_url: None,
             signaling_url: None,
             auto_accept_trusted: false,

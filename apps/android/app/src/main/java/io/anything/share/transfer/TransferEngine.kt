@@ -30,6 +30,7 @@ import io.anything.share.security.SecurityCrypto
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import org.bouncycastle.crypto.digests.Blake3Digest
+import java.io.BufferedInputStream
 import java.io.File
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
@@ -184,13 +185,16 @@ object SafTransferAdapter {
         val name = queryDisplayName(cr, uri)
         val clean = PathSafety.sanitizeRelativePath(name)
         val (size, blake3) = computeStreamSizeAndBlake3(cr, uri)
-        val chunks = if (size == 0L) 0L else (size + chunkSize - 1) / chunkSize
+        val effectiveChunk = if (chunkSize == AnythingWire.DEFAULT_CHUNK_SIZE) {
+            if (size >= 4L * 1024L * 1024L) 1024 * 1024 else 256 * 1024
+        } else chunkSize
+        val chunks = if (size == 0L) 0L else (size + effectiveChunk - 1) / effectiveChunk
         out.add(
             uri to TransferItemMeta(
                 item_index = out.size,
                 relative_path = clean,
                 size_bytes = size,
-                chunk_size = chunkSize,
+                chunk_size = effectiveChunk,
                 chunk_count = chunks,
                 blake3_hex = blake3,
                 mime_type = cr.getType(uri) ?: "application/octet-stream",
@@ -214,13 +218,16 @@ object SafTransferAdapter {
             } else if (child.isFile) {
                 val clean = PathSafety.sanitizeRelativePath(rel)
                 val (size, blake3) = computeStreamSizeAndBlake3(cr, child.uri)
-                val chunks = if (size == 0L) 0L else (size + chunkSize - 1) / chunkSize
+                val effectiveChunk = if (chunkSize == AnythingWire.DEFAULT_CHUNK_SIZE) {
+                    if (size >= 4L * 1024L * 1024L) 1024 * 1024 else 256 * 1024
+                } else chunkSize
+                val chunks = if (size == 0L) 0L else (size + effectiveChunk - 1) / effectiveChunk
                 out.add(
                     child.uri to TransferItemMeta(
                         item_index = out.size,
                         relative_path = clean,
                         size_bytes = size,
-                        chunk_size = chunkSize,
+                        chunk_size = effectiveChunk,
                         chunk_count = chunks,
                         blake3_hex = blake3,
                         mime_type = child.type ?: "application/octet-stream",
@@ -243,14 +250,16 @@ object SafTransferAdapter {
 
     private fun computeStreamSizeAndBlake3(cr: ContentResolver, uri: Uri): Pair<Long, String> {
         val digest = Blake3Digest(256)
-        val buf = ByteArray(256 * 1024)
+        val buf = ByteArray(1024 * 1024)
         var total = 0L
-        cr.openInputStream(uri)?.use { inp ->
-            while (true) {
-                val n = inp.read(buf)
-                if (n <= 0) break
-                digest.update(buf, 0, n)
-                total += n
+        cr.openInputStream(uri)?.let { raw ->
+            BufferedInputStream(raw, 1024 * 1024).use { inp ->
+                while (true) {
+                    val n = inp.read(buf)
+                    if (n <= 0) break
+                    digest.update(buf, 0, n)
+                    total += n
+                }
             }
         } ?: error("Cannot open URI $uri")
         val out = ByteArray(32)
@@ -311,6 +320,7 @@ object AndroidTransferEngine {
         val resumedBytes = sentBytes
         val tidBytes = uuidToBytes(transferId)
         val startedNs = System.nanoTime()
+        var lastTickNs = startedNs
 
         for ((uri, meta) in items) {
             val resume = resumeMap[meta.item_index]
@@ -322,36 +332,42 @@ object AndroidTransferEngine {
             if (!bitset.isComplete() && meta.chunk_count > 0) {
                 val cr = context.contentResolver
                 val chunkBuf = ByteArray(meta.chunk_size)
-                cr.openInputStream(uri)?.use { inp ->
-                    for (idx in 0 until meta.chunk_count) {
-                        if (pausedOrCanceled.get()) {
-                            session.sendControl(ControlMessage.TransferPause(transferId))
-                            throw IllegalStateException("Paused or canceled by user")
+                cr.openInputStream(uri)?.let { rawInp ->
+                    BufferedInputStream(rawInp, minOf(1024 * 1024, meta.chunk_size)).use { inp ->
+                        for (idx in 0 until meta.chunk_count) {
+                            if (pausedOrCanceled.get()) {
+                                session.sendControl(ControlMessage.TransferPause(transferId))
+                                throw IllegalStateException("Paused or canceled by user")
+                            }
+                            val offset = idx * meta.chunk_size.toLong()
+                            val expectedLen = minOf(meta.chunk_size.toLong(), meta.size_bytes - offset).toInt()
+                            var readTotal = 0
+                            while (readTotal < expectedLen) {
+                                val r = inp.read(chunkBuf, readTotal, expectedLen - readTotal)
+                                if (r <= 0) error("Unexpected EOF while streaming ${meta.relative_path}")
+                                readTotal += r
+                            }
+                            if (bitset.isVerified(idx)) continue
+                            val chunkBytes = if (readTotal == chunkBuf.size) chunkBuf else chunkBuf.copyOf(readTotal)
+                            val hash = SecurityCrypto.blake3(chunkBytes)
+                            session.sendChunk(ChunkFrame(tidBytes, meta.item_index, idx, hash, chunkBytes))
+                            sentBytes += expectedLen
+                            val nowNs = System.nanoTime()
+                            if ((nowNs - lastTickNs) >= 120_000_000L || sentBytes >= totalBytes) {
+                                lastTickNs = nowNs
+                                val elapsedSec = ((nowNs - startedNs) / 1e9).coerceAtLeast(0.01)
+                                onProgress(
+                                    TransferProgressUpdate(
+                                        transferId = transferId,
+                                        fileName = meta.relative_path,
+                                        bytesTransferred = sentBytes,
+                                        totalBytes = totalBytes,
+                                        speedBps = (sentBytes - resumedBytes) / elapsedSec,
+                                        resumedBytes = resumedBytes,
+                                    )
+                                )
+                            }
                         }
-                        val offset = idx * meta.chunk_size.toLong()
-                        val expectedLen = minOf(meta.chunk_size.toLong(), meta.size_bytes - offset).toInt()
-                        var readTotal = 0
-                        while (readTotal < expectedLen) {
-                            val r = inp.read(chunkBuf, readTotal, expectedLen - readTotal)
-                            if (r <= 0) error("Unexpected EOF while streaming ${meta.relative_path}")
-                            readTotal += r
-                        }
-                        if (bitset.isVerified(idx)) continue
-                        val chunkBytes = if (readTotal == chunkBuf.size) chunkBuf.clone() else chunkBuf.copyOf(readTotal)
-                        val hash = SecurityCrypto.blake3(chunkBytes)
-                        session.sendChunk(ChunkFrame(tidBytes, meta.item_index, idx, hash, chunkBytes))
-                        sentBytes += expectedLen
-                        val elapsedSec = ((System.nanoTime() - startedNs) / 1e9).coerceAtLeast(0.01)
-                        onProgress(
-                            TransferProgressUpdate(
-                                transferId = transferId,
-                                fileName = meta.relative_path,
-                                bytesTransferred = sentBytes,
-                                totalBytes = totalBytes,
-                                speedBps = (sentBytes - resumedBytes) / elapsedSec,
-                                resumedBytes = resumedBytes,
-                            )
-                        )
                     }
                 } ?: error("Cannot open URI for streaming: ${meta.relative_path}")
             }
@@ -531,69 +547,104 @@ object AndroidTransferEngine {
         val startedNs = System.nanoTime()
         val savedLocations = mutableListOf<String>()
         var lastTickNs = startedNs
+        val bitsetMap = mutableMapOf<Int, VerifiedChunkBitset>()
+        val openFiles = mutableMapOf<Int, RandomAccessFile>()
+        val chunksSinceSave = mutableMapOf<Int, Int>()
 
-        while (true) {
-            when (val pkt = session.recvPacket()) {
-                is WirePacket.Chunk -> {
-                    val c = pkt.frame
-                    val (meta, ckpt) = partMap[c.itemIndex] ?: error("Unknown item ${c.itemIndex}")
-                    val actualHash = SecurityCrypto.blake3(c.data)
-                    require(actualHash.contentEquals(c.blake3Hash)) { "Chunk BLAKE3 mismatch" }
-                    val partFile = File(ckpt.part_file_path)
-                    RandomAccessFile(partFile, "rw").use { raf ->
-                        raf.seek(c.chunkIndex * meta.chunk_size.toLong())
-                        raf.write(c.data)
-                    }
-                    val bs = VerifiedChunkBitset.fromBase64(meta.chunk_count, ckpt.bitset_b64)
-                    if (!bs.isVerified(c.chunkIndex)) {
-                        bs.markVerified(c.chunkIndex)
-                        rxTotal += c.data.size
-                    }
-                    val updated = ckpt.copy(bitset_b64 = bs.toBase64())
-                    partMap[c.itemIndex] = meta to updated
-                    recoveryStore.save(updated)
-                    val nowNs = System.nanoTime()
-                    if ((nowNs - lastTickNs) >= 150_000_000L || rxTotal >= offer.total_bytes) {
-                        lastTickNs = nowNs
-                        val elapsed = ((nowNs - startedNs) / 1e9).coerceAtLeast(0.01)
-                        onProgress(
-                            TransferProgressUpdate(
-                                transferId = offer.transfer_id,
-                                fileName = meta.relative_path,
-                                bytesTransferred = rxTotal,
-                                totalBytes = offer.total_bytes,
-                                speedBps = (rxTotal - resumedTotal) / elapsed,
-                                resumedBytes = resumedTotal,
+        for ((idx, pair) in partMap) {
+            val (meta, ckpt) = pair
+            bitsetMap[idx] = VerifiedChunkBitset.fromBase64(meta.chunk_count, ckpt.bitset_b64)
+            if (meta.size_bytes > 0L) {
+                val partFile = File(ckpt.part_file_path)
+                val raf = RandomAccessFile(partFile, "rw")
+                raf.setLength(meta.size_bytes)
+                openFiles[idx] = raf
+            }
+            chunksSinceSave[idx] = 0
+        }
+
+        try {
+            while (true) {
+                when (val pkt = session.recvPacket()) {
+                    is WirePacket.Chunk -> {
+                        val c = pkt.frame
+                        val (meta, ckpt) = partMap[c.itemIndex] ?: error("Unknown item ${c.itemIndex}")
+                        val actualHash = SecurityCrypto.blake3(c.data)
+                        require(actualHash.contentEquals(c.blake3Hash)) { "Chunk BLAKE3 mismatch" }
+                        val raf = openFiles[c.itemIndex]
+                        if (raf != null) {
+                            raf.seek(c.chunkIndex * meta.chunk_size.toLong())
+                            raf.write(c.data)
+                        }
+                        val bs = bitsetMap.getValue(c.itemIndex)
+                        if (!bs.isVerified(c.chunkIndex)) {
+                            bs.markVerified(c.chunkIndex)
+                            rxTotal += c.data.size
+                        }
+                        val nChunks = chunksSinceSave.getOrDefault(c.itemIndex, 0) + 1
+                        if (nChunks >= 16 || bs.isComplete()) {
+                            val updated = ckpt.copy(bitset_b64 = bs.toBase64())
+                            partMap[c.itemIndex] = meta to updated
+                            recoveryStore.save(updated)
+                            chunksSinceSave[c.itemIndex] = 0
+                        } else {
+                            chunksSinceSave[c.itemIndex] = nChunks
+                        }
+                        val nowNs = System.nanoTime()
+                        if ((nowNs - lastTickNs) >= 120_000_000L || rxTotal >= offer.total_bytes) {
+                            lastTickNs = nowNs
+                            val elapsed = ((nowNs - startedNs) / 1e9).coerceAtLeast(0.01)
+                            onProgress(
+                                TransferProgressUpdate(
+                                    transferId = offer.transfer_id,
+                                    fileName = meta.relative_path,
+                                    bytesTransferred = rxTotal,
+                                    totalBytes = offer.total_bytes,
+                                    speedBps = (rxTotal - resumedTotal) / elapsed,
+                                    resumedBytes = resumedTotal,
+                                )
                             )
-                        )
-                    }
-                }
-                is WirePacket.Control -> when (val msg = pkt.message) {
-                    is ControlMessage.ItemComplete -> {
-                        val (meta, ckpt) = partMap[msg.item_index] ?: continue
-                        val bs = VerifiedChunkBitset.fromBase64(meta.chunk_count, ckpt.bitset_b64)
-                        require(bs.isComplete()) { "Incomplete chunks for ${meta.relative_path}" }
-                        val partFile = File(ckpt.part_file_path)
-                        if (!partFile.exists() && meta.size_bytes == 0L) {
-                            partFile.createNewFile()
                         }
-                        val verifiedHash = hashFileBlake3(partFile)
-                        if (verifiedHash != meta.blake3_hex || verifiedHash != msg.file_blake3_hex) {
-                            session.sendControl(ControlMessage.ErrorNotice("integrity", "Whole-file BLAKE3 mismatch for ${meta.relative_path}"))
-                            error("Whole-file BLAKE3 verification failed")
+                    }
+                    is WirePacket.Control -> when (val msg = pkt.message) {
+                        is ControlMessage.ItemComplete -> {
+                            val (meta, ckpt) = partMap[msg.item_index] ?: continue
+                            val bs = bitsetMap.getValue(msg.item_index)
+                            require(bs.isComplete()) { "Incomplete chunks for ${meta.relative_path}" }
+                            openFiles.remove(msg.item_index)?.let { raf ->
+                                runCatching { raf.close() }
+                            }
+                            val partFile = File(ckpt.part_file_path)
+                            if (!partFile.exists() && meta.size_bytes == 0L) {
+                                partFile.createNewFile()
+                            }
+                            val verifiedHash = hashFileBlake3(partFile)
+                            if (verifiedHash != meta.blake3_hex || verifiedHash != msg.file_blake3_hex) {
+                                session.sendControl(ControlMessage.ErrorNotice("integrity", "Whole-file BLAKE3 mismatch for ${meta.relative_path}"))
+                                error("Whole-file BLAKE3 verification failed")
+                            }
+                            val savedLocation = persistVerifiedFile(context, partFile, ckpt.final_dest_path, meta.relative_path, meta.mime_type)
+                            recoveryStore.remove(offer.transfer_id, msg.item_index)
+                            savedLocations.add(savedLocation)
                         }
-                        val savedLocation = persistVerifiedFile(context, partFile, ckpt.final_dest_path, meta.relative_path, meta.mime_type)
-                        recoveryStore.remove(offer.transfer_id, msg.item_index)
-                        savedLocations.add(savedLocation)
+                        is ControlMessage.TransferComplete -> {
+                            session.sendControl(ControlMessage.TransferComplete(offer.transfer_id))
+                            break
+                        }
+                        is ControlMessage.TransferPause -> {
+                            for ((idx, pair) in partMap) {
+                                val bs = bitsetMap[idx] ?: continue
+                                recoveryStore.save(pair.second.copy(bitset_b64 = bs.toBase64()))
+                            }
+                            throw IllegalStateException("Paused by peer")
+                        }
+                        is ControlMessage.TransferCancel -> throw IllegalStateException("Canceled: ${msg.reason}")
+                        else -> {}
                     }
-                    is ControlMessage.TransferComplete -> {
-                        session.sendControl(ControlMessage.TransferComplete(offer.transfer_id))
-                        break
-                    }
-                    is ControlMessage.TransferCancel -> throw IllegalStateException("Canceled: ${msg.reason}")
-                    else -> {}
                 }
             }
+        } finally {
+            openFiles.values.forEach { raf -> runCatching { raf.close() } }
         }
         return savedLocations
     }
@@ -648,8 +699,8 @@ object AndroidTransferEngine {
 
     private fun hashFileBlake3(file: File): String {
         val digest = Blake3Digest(256)
-        val buf = ByteArray(256 * 1024)
-        file.inputStream().use { inp ->
+        val buf = ByteArray(1024 * 1024)
+        BufferedInputStream(file.inputStream(), 1024 * 1024).use { inp ->
             while (true) {
                 val n = inp.read(buf)
                 if (n <= 0) break

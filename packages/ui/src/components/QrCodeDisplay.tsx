@@ -4,6 +4,52 @@ import { Copy, Check, RefreshCw } from "lucide-react";
 import { Button } from "./Button";
 import { Card } from "./Card";
 
+export interface QrSvgBoxProps {
+  value: string;
+  size?: number;
+  ariaLabel?: string;
+}
+
+export const QrSvgBox: React.FC<QrSvgBoxProps> = ({
+  value,
+  size = 180,
+  ariaLabel = "QR Code",
+}) => {
+  const [svgMarkup, setSvgMarkup] = useState<string>("");
+
+  useEffect(() => {
+    let active = true;
+    QRCode.toString(value, { type: "svg", margin: 1, width: size - 12 })
+      .then((svg) => {
+        if (active) setSvgMarkup(svg);
+      })
+      .catch(() => {
+        if (active) setSvgMarkup("");
+      });
+    return () => {
+      active = false;
+    };
+  }, [value, size]);
+
+  return (
+    <div
+      style={{
+        width: size,
+        height: size,
+        padding: 6,
+        borderRadius: 14,
+        background: "#ffffff",
+        border: "1px solid var(--any-border)",
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "center",
+      }}
+      aria-label={ariaLabel}
+      dangerouslySetInnerHTML={{ __html: svgMarkup }}
+    />
+  );
+};
+
 export interface QrCodeDisplayProps {
   qrUri: string;
   shortCode: string;

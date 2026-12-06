@@ -141,7 +141,7 @@ async fn handle_relay_conn(
         _ => return Err("closed before register".into()),
     };
 
-    let (tx_bin, mut rx_bin) = mpsc::channel::<Vec<u8>>(64);
+    let (tx_bin, mut rx_bin) = mpsc::channel::<Vec<u8>>(256);
     let peer_count = {
         let mut guard = state.lock().await;
         if guard.rooms.len() >= guard.cfg.max_rooms && !guard.rooms.contains_key(&room_id) {

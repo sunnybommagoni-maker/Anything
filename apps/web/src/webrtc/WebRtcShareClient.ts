@@ -1,7 +1,7 @@
 import { sanitizeRelativePath } from "@anything/shared";
 
 const WEB_CHUNK_SIZE = 64 * 1024;
-const HIGH_WATER_MARK = 512 * 1024;
+const HIGH_WATER_MARK = 2 * 1024 * 1024;
 
 export interface WebPeerInfo {
   peer_id: string;
@@ -140,6 +140,80 @@ export class WebRtcShareClient {
     this.ws = null;
     this.peers = [];
     this.callbacks.onPeersChanged([]);
+  }
+
+  /**
+   * Serverless Direct P2P pairing (Step 1 - Sender/Initiator):
+   * Generates a self-contained Offer code bundled with gathered ICE candidates
+   * so two browsers can connect directly without running a signaling server.
+   */
+  async createManualOffer(displayName: string, iceServers?: RTCIceServer[]): Promise<string> {
+    this.disconnect();
+    this.displayName = displayName;
+    if (iceServers && iceServers.length > 0) {
+      this.iceServers = iceServers;
+    }
+    const pc = new RTCPeerConnection({ iceServers: this.iceServers });
+    this.pc = pc;
+    this.wireManualConnectionEvents(pc);
+    const dc = pc.createDataChannel("anything-data", { ordered: true });
+    this.attachDataChannel(dc);
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    await waitForIceGathering(pc);
+    this.callbacks.onStatus("Offer Ready — Share Offer Code with Receiver");
+    return encodeManualBundle({ name: displayName, sdp: pc.localDescription! });
+  }
+
+  /**
+   * Serverless Direct P2P pairing (Step 2 - Receiver):
+   * Accepts an `ANYWEB1:` Offer code and returns a self-contained Answer code.
+   */
+  async acceptManualOfferAndCreateAnswer(
+    offerCode: string,
+    displayName: string,
+    iceServers?: RTCIceServer[]
+  ): Promise<string> {
+    this.disconnect();
+    this.displayName = displayName;
+    if (iceServers && iceServers.length > 0) {
+      this.iceServers = iceServers;
+    }
+    const decoded = decodeManualBundle(offerCode);
+    const pc = new RTCPeerConnection({ iceServers: this.iceServers });
+    this.pc = pc;
+    this.wireManualConnectionEvents(pc);
+    pc.ondatachannel = (ev) => {
+      this.attachDataChannel(ev.channel);
+    };
+    await pc.setRemoteDescription(new RTCSessionDescription(decoded.sdp));
+    const answer = await pc.createAnswer();
+    await pc.setLocalDescription(answer);
+    await waitForIceGathering(pc);
+    this.peers = [{ peer_id: "manual-peer", display_name: decoded.name || "Remote Browser", platform: "web" }];
+    this.callbacks.onPeersChanged(this.peers);
+    this.callbacks.onStatus("Answer Ready — Send Answer Code Back to Starter");
+    return encodeManualBundle({ name: displayName, sdp: pc.localDescription! });
+  }
+
+  /**
+   * Serverless Direct P2P pairing (Step 3 - Sender/Initiator):
+   * Completes the direct WebRTC DataChannel using the Receiver's `ANYWEB1:` Answer code.
+   */
+  async completeManualOffer(answerCode: string): Promise<void> {
+    if (!this.pc) {
+      throw new Error("Create an Offer code first before pasting an Answer code.");
+    }
+    const decoded = decodeManualBundle(answerCode);
+    await this.pc.setRemoteDescription(new RTCSessionDescription(decoded.sdp));
+    this.peers = [{ peer_id: "manual-peer", display_name: decoded.name || "Remote Browser", platform: "web" }];
+    this.callbacks.onPeersChanged(this.peers);
+  }
+
+  private wireManualConnectionEvents(pc: RTCPeerConnection): void {
+    pc.onconnectionstatechange = () => {
+      this.callbacks.onStatus(`WebRTC Direct: ${pc.connectionState}`);
+    };
   }
 
   respondToOffer(accepted: boolean): void {
@@ -317,7 +391,7 @@ export class WebRtcShareClient {
 
   private attachDataChannel(dc: RTCDataChannel): void {
     dc.binaryType = "arraybuffer";
-    dc.bufferedAmountLowThreshold = 128 * 1024;
+    dc.bufferedAmountLowThreshold = 512 * 1024;
     this.dc = dc;
     dc.onopen = () => {
       this.callbacks.onStatus("Encrypted WebRTC P2P DataChannel Open");
@@ -447,4 +521,46 @@ async function bufferSha256Hex(buf: ArrayBuffer): Promise<string> {
   return Array.from(new Uint8Array(digest))
     .map((b) => b.toString(16).padStart(2, "0"))
     .join("");
+}
+
+function encodeManualBundle(bundle: { name: string; sdp: RTCSessionDescriptionInit }): string {
+  const bytes = new TextEncoder().encode(JSON.stringify(bundle));
+  let binary = "";
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  const b64 = btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  return `ANYWEB1:${b64}`;
+}
+
+function decodeManualBundle(raw: string): { name: string; sdp: RTCSessionDescriptionInit } {
+  const trimmed = raw.trim();
+  const payload = trimmed.startsWith("ANYWEB1:") ? trimmed.slice("ANYWEB1:".length) : trimmed;
+  const b64 = payload.replace(/-/g, "+").replace(/_/g, "/");
+  const padded = b64 + "=".repeat((4 - (b64.length % 4)) % 4);
+  const binary = atob(padded);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return JSON.parse(new TextDecoder().decode(bytes)) as {
+    name: string;
+    sdp: RTCSessionDescriptionInit;
+  };
+}
+
+async function waitForIceGathering(pc: RTCPeerConnection, timeoutMs = 2500): Promise<void> {
+  if (pc.iceGatheringState === "complete") return;
+  await new Promise<void>((resolve) => {
+    const finish = () => {
+      pc.removeEventListener("icegatheringstatechange", onChange);
+      window.clearTimeout(timer);
+      resolve();
+    };
+    const onChange = () => {
+      if (pc.iceGatheringState === "complete") finish();
+    };
+    const timer = window.setTimeout(finish, timeoutMs);
+    pc.addEventListener("icegatheringstatechange", onChange);
+  });
 }

@@ -13,7 +13,7 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 use crate::TransportError;
 
-const OUTBOUND_QUEUE_CAP: usize = 64;
+const OUTBOUND_QUEUE_CAP: usize = 256;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -148,9 +148,25 @@ impl RelayClient {
         let (tx_in, rx_in) = mpsc::channel::<std::io::Result<Vec<u8>>>(OUTBOUND_QUEUE_CAP);
 
         tokio::spawn(async move {
-            while let Some(bytes) = out_queue_writer.pop_next().await {
-                if sink.send(Message::Binary(bytes.into())).await.is_err() {
-                    break;
+            let mut ping_ticker = tokio::time::interval(std::time::Duration::from_secs(15));
+            ping_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    maybe_bytes = out_queue_writer.pop_next() => {
+                        match maybe_bytes {
+                            Some(bytes) => {
+                                if sink.send(Message::Binary(bytes.into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                            None => break,
+                        }
+                    }
+                    _ = ping_ticker.tick() => {
+                        if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
+                            break;
+                        }
+                    }
                 }
             }
             out_queue_writer.close();

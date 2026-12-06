@@ -199,6 +199,15 @@ impl DiscoveryEngine {
             self.local_announcement.platform.as_str().to_string(),
         );
         props.insert("name".to_string(), self.local_announcement.display_name.clone());
+        let ips_csv = local_ipv4_routes(self.local_announcement.listen_port)
+            .into_iter()
+            .filter(|r| r.priority < 4)
+            .map(|r| r.endpoint)
+            .collect::<Vec<_>>()
+            .join(",");
+        if !ips_csv.is_empty() {
+            props.insert("ips".to_string(), ips_csv);
+        }
         if let Some(scope) = &self.config.session_scope {
             props.insert("scope".to_string(), scope.clone());
         }
@@ -259,12 +268,19 @@ impl DiscoveryEngine {
                                 .unwrap_or("")
                                 .to_string();
                             let port = info.get_port();
-                            let addrs: Vec<String> = info
+                            let mut addrs: Vec<String> = info
                                 .get_addresses_v4()
                                 .into_iter()
                                 .filter(|ip| !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local())
                                 .map(|ip| format!("{ip}:{port}"))
                                 .collect();
+                            if let Some(ips_csv) = info.get_property_val_str("ips") {
+                                for ep in ips_csv.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                                    if !addrs.iter().any(|existing| existing == ep) {
+                                        addrs.push(ep.to_string());
+                                    }
+                                }
+                            }
                             if addrs.is_empty() {
                                 continue;
                             }

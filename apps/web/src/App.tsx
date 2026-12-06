@@ -58,6 +58,13 @@ export const App: React.FC = () => {
   const [receivedClips, setReceivedClips] = useState<Array<{ text: string; senderName: string }>>([]);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [dropActive, setDropActive] = useState(false);
+  const [pairMode, setPairMode] = useState<"direct" | "room">(
+    initialRoom.autoConnect ? "room" : "direct"
+  );
+  const [manualOfferOut, setManualOfferOut] = useState("");
+  const [manualInputCode, setManualInputCode] = useState("");
+  const [manualAnswerOut, setManualAnswerOut] = useState("");
+  const [manualStatusNote, setManualStatusNote] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
@@ -81,8 +88,7 @@ export const App: React.FC = () => {
     return `${base}/?room=${encodeURIComponent(roomId)}&sig=${encodeURIComponent(signalingUrl)}`;
   }, [roomId, signalingUrl]);
 
-  const handleConnect = async () => {
-    setErrorMsg(null);
+  const buildIceServers = (): RTCIceServer[] => {
     const iceServers: RTCIceServer[] = [{ urls: "stun:stun.l.google.com:19302" }];
     if (turnUrl.trim()) {
       iceServers.push({
@@ -91,7 +97,46 @@ export const App: React.FC = () => {
         credential: turnCred.trim() || undefined,
       });
     }
-    await client.connect(signalingUrl, roomId, displayName, iceServers);
+    return iceServers;
+  };
+
+  const handleConnect = async () => {
+    setErrorMsg(null);
+    await client.connect(signalingUrl, roomId, displayName, buildIceServers());
+  };
+
+  const handleCreateDirectOffer = async () => {
+    setErrorMsg(null);
+    setManualAnswerOut("");
+    setManualStatusNote(null);
+    try {
+      const code = await client.createManualOffer(displayName, buildIceServers());
+      setManualOfferOut(code);
+      setManualStatusNote("Step 1 done: Copy this Offer Code to the other browser, then paste their Answer Code below.");
+    } catch (e) {
+      setErrorMsg(String(e));
+    }
+  };
+
+  const handleAcceptDirectCode = async () => {
+    if (!manualInputCode.trim()) return;
+    setErrorMsg(null);
+    try {
+      if (manualOfferOut) {
+        await client.completeManualOffer(manualInputCode.trim());
+        setManualStatusNote("Connected! You can now send or receive files below.");
+      } else {
+        const answer = await client.acceptManualOfferAndCreateAnswer(
+          manualInputCode.trim(),
+          displayName,
+          buildIceServers()
+        );
+        setManualAnswerOut(answer);
+        setManualStatusNote("Send this Answer Code back to the device that created the Offer.");
+      }
+    } catch (e) {
+      setErrorMsg(`Invalid pairing code: ${String(e)}`);
+    }
   };
 
   useEffect(() => {
@@ -142,7 +187,8 @@ export const App: React.FC = () => {
         <Info size={17} style={{ color: "var(--any-accent)", flexShrink: 0, marginTop: 2 }} />
         <div style={{ fontSize: 12.5, color: "var(--any-text-secondary)" }}>
           <strong>Browser Sandbox Notice:</strong> Web browsers cannot broadcast raw mDNS/UDP discovery or listen on raw TCP sockets.
-          Anything Web establishes encrypted peer-to-peer WebRTC DataChannels via a room code or QR link and uses the File API for streaming transfers.
+          Anything Web establishes encrypted peer-to-peer WebRTC DataChannels (with zero-server <strong>Direct Code</strong> or optional Room Server) and uses the File API for streaming transfers.
+          To send/receive directly with a Windows PC on the same Wi-Fi, open the <strong>Browser Link</strong> QR generated inside the Windows app.
         </div>
       </Card>
 
@@ -154,20 +200,150 @@ export const App: React.FC = () => {
 
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(310px, 1fr))", gap: 16 }}>
         <Card>
-          <h2 style={{ margin: "0 0 12px", fontSize: 15, fontWeight: 600 }}>1. Pairing Session</h2>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 12 }}>
+            <h2 style={{ margin: 0, fontSize: 15, fontWeight: 600 }}>1. Pairing Session</h2>
+            <div style={{ display: "flex", gap: 6 }}>
+              <Button
+                size="sm"
+                variant={pairMode === "direct" ? "primary" : "secondary"}
+                onClick={() => setPairMode("direct")}
+              >
+                Direct Code (No Server)
+              </Button>
+              <Button
+                size="sm"
+                variant={pairMode === "room" ? "primary" : "secondary"}
+                onClick={() => setPairMode("room")}
+              >
+                Room Server
+              </Button>
+            </div>
+          </div>
+
           <div style={{ display: "grid", gap: 10 }}>
             <label style={{ fontSize: 12.5 }}>
               Device Name
               <input className="any-input" value={displayName} onChange={(e) => setDisplayName(e.target.value)} style={{ marginTop: 4 }} />
             </label>
-            <label style={{ fontSize: 12.5 }}>
-              Room / Pairing Code
-              <input className="any-input any-mono" value={roomId} onChange={(e) => setRoomId(e.target.value)} style={{ marginTop: 4 }} />
-            </label>
-            <label style={{ fontSize: 12.5 }}>
-              Signaling WebSocket URL
-              <input className="any-input any-mono" value={signalingUrl} onChange={(e) => setSignalingUrl(e.target.value)} style={{ marginTop: 4 }} />
-            </label>
+
+            {pairMode === "direct" ? (
+              <div style={{ display: "grid", gap: 10 }}>
+                <div style={{ fontSize: 12, color: "var(--any-text-secondary)" }}>
+                  Connect two browsers anywhere with zero backend server: one browser creates an Offer Code, the other pastes it to generate an Answer Code.
+                </div>
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  <Button variant="primary" onClick={handleCreateDirectOffer}>
+                    <Wifi size={14} /> 1. Create Offer Code
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    onClick={() => {
+                      client.disconnect();
+                      setManualOfferOut("");
+                      setManualAnswerOut("");
+                      setManualInputCode("");
+                      setManualStatusNote(null);
+                    }}
+                  >
+                    Reset
+                  </Button>
+                </div>
+
+                {manualOfferOut && (
+                  <div style={{ display: "grid", gap: 6, background: "var(--any-surface-muted)", padding: 10, borderRadius: 10 }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                      <strong style={{ fontSize: 12 }}>Your Offer Code (send to other browser):</strong>
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        onClick={() => void navigator.clipboard?.writeText(manualOfferOut)}
+                      >
+                        <Copy size={12} /> Copy Offer
+                      </Button>
+                    </div>
+                    <textarea
+                      readOnly
+                      className="any-input any-mono"
+                      rows={2}
+                      value={manualOfferOut}
+                      style={{ fontSize: 11 }}
+                    />
+                  </div>
+                )}
+
+                <label style={{ fontSize: 12.5 }}>
+                  {manualOfferOut ? "2. Paste Receiver's Answer Code" : "Or Paste Sender's Offer Code"}
+                  <div style={{ display: "flex", gap: 6, marginTop: 4 }}>
+                    <input
+                      className="any-input any-mono"
+                      placeholder="ANYWEB1:..."
+                      value={manualInputCode}
+                      onChange={(e) => setManualInputCode(e.target.value)}
+                    />
+                    <Button variant="primary" disabled={!manualInputCode.trim()} onClick={handleAcceptDirectCode}>
+                      {manualOfferOut ? "Connect" : "Create Answer"}
+                    </Button>
+                  </div>
+                </label>
+
+                {manualAnswerOut && (
+                  <div style={{ display: "grid", gap: 6, background: "var(--any-surface-muted)", padding: 10, borderRadius: 10 }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                      <strong style={{ fontSize: 12 }}>Your Answer Code (send back to starter):</strong>
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        onClick={() => void navigator.clipboard?.writeText(manualAnswerOut)}
+                      >
+                        <Copy size={12} /> Copy Answer
+                      </Button>
+                    </div>
+                    <textarea
+                      readOnly
+                      className="any-input any-mono"
+                      rows={2}
+                      value={manualAnswerOut}
+                      style={{ fontSize: 11 }}
+                    />
+                  </div>
+                )}
+
+                {manualStatusNote && (
+                  <div style={{ fontSize: 12, color: "var(--any-accent)" }}>{manualStatusNote}</div>
+                )}
+              </div>
+            ) : (
+              <>
+                <label style={{ fontSize: 12.5 }}>
+                  Room / Pairing Code
+                  <input className="any-input any-mono" value={roomId} onChange={(e) => setRoomId(e.target.value)} style={{ marginTop: 4 }} />
+                </label>
+                <label style={{ fontSize: 12.5 }}>
+                  Signaling WebSocket URL
+                  <input className="any-input any-mono" value={signalingUrl} onChange={(e) => setSignalingUrl(e.target.value)} style={{ marginTop: 4 }} />
+                </label>
+                <div style={{ display: "flex", gap: 8, marginTop: 4, flexWrap: "wrap" }}>
+                  <Button variant="primary" onClick={handleConnect}>
+                    <Wifi size={14} /> Join Room
+                  </Button>
+                  <Button variant="secondary" onClick={() => client.disconnect()}>
+                    Disconnect
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    onClick={async () => {
+                      await navigator.clipboard?.writeText(roomShareUrl);
+                      setCopiedLink(true);
+                      window.setTimeout(() => setCopiedLink(false), 1800);
+                    }}
+                  >
+                    {copiedLink ? <Check size={14} /> : <Copy size={14} />}
+                    {copiedLink ? "Copied Link" : "Copy Share URL"}
+                  </Button>
+                </div>
+              </>
+            )}
+
             <details style={{ fontSize: 12 }}>
               <summary style={{ cursor: "pointer", color: "var(--any-text-secondary)" }}>
                 Optional TURN Relay (for strict corporate/mobile NATs)
@@ -180,27 +356,9 @@ export const App: React.FC = () => {
                 </div>
               </div>
             </details>
-            <div style={{ display: "flex", gap: 8, marginTop: 4, flexWrap: "wrap" }}>
-              <Button variant="primary" onClick={handleConnect}>
-                <Wifi size={14} /> Join Room
-              </Button>
-              <Button variant="secondary" onClick={() => client.disconnect()}>
-                Disconnect
-              </Button>
-              <Button
-                variant="secondary"
-                onClick={async () => {
-                  await navigator.clipboard?.writeText(roomShareUrl);
-                  setCopiedLink(true);
-                  window.setTimeout(() => setCopiedLink(false), 1800);
-                }}
-              >
-                {copiedLink ? <Check size={14} /> : <Copy size={14} />}
-                {copiedLink ? "Copied Link" : "Copy Share URL"}
-              </Button>
-            </div>
+
             <div style={{ fontSize: 12.5, color: "var(--any-text-secondary)" }}>
-              Connected peers in room: <strong>{peers.length}</strong>{" "}
+              Connected peers: <strong>{peers.length}</strong>{" "}
               {peers.map((p) => (
                 <span key={p.peer_id} className="any-badge" style={{ marginLeft: 6 }}>
                   {p.display_name} ({p.platform})
@@ -210,17 +368,19 @@ export const App: React.FC = () => {
           </div>
         </Card>
 
-        <div>
-          <QrCodeDisplay
-            qrUri={roomShareUrl}
-            shortCode={roomId}
-            expiresAtUnixMs={Date.now() + 900_000}
-          />
-          <div style={{ textAlign: "center", fontSize: 11.5, color: "var(--any-text-muted)", marginTop: 6 }}>
-            <QrCode size={12} style={{ verticalAlign: "middle", marginRight: 4 }} />
-            Open this link or scan from another browser / iPhone / Android device
+        {pairMode === "room" && (
+          <div>
+            <QrCodeDisplay
+              qrUri={roomShareUrl}
+              shortCode={roomId}
+              expiresAtUnixMs={Date.now() + 900_000}
+            />
+            <div style={{ textAlign: "center", fontSize: 11.5, color: "var(--any-text-muted)", marginTop: 6 }}>
+              <QrCode size={12} style={{ verticalAlign: "middle", marginRight: 4 }} />
+              Open this link or scan from another browser / iPhone / Android device
+            </div>
           </div>
-        </div>
+        )}
       </div>
 
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(310px, 1fr))", gap: 16, marginTop: 16 }}>

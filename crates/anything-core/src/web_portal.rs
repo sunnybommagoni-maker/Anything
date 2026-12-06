@@ -7,7 +7,7 @@ use std::time::Instant;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use tokio::fs::File;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
@@ -30,7 +30,7 @@ use crate::{
 use tokio::sync::broadcast;
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
-const STREAM_BUF_BYTES: usize = 64 * 1024;
+const STREAM_BUF_BYTES: usize = 512 * 1024;
 const MAX_UPLOAD_BYTES: u64 = 16 * 1024 * 1024 * 1024; // 16 GiB safety cap
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -119,6 +119,7 @@ impl WebPortalServer {
                     accepted = listener.accept() => {
                         match accepted {
                             Ok((stream, addr)) => {
+                                let _ = stream.set_nodelay(true);
                                 let me = Arc::clone(&srv);
                                 tokio::spawn(async move {
                                     if let Err(err) = me.handle_http(stream, addr).await {
@@ -142,6 +143,15 @@ impl WebPortalServer {
         &self,
         paths: &[PathBuf],
         ttl_secs: i64,
+    ) -> Result<BrowserShareSummary, CoreError> {
+        self.create_share_with_external(paths, ttl_secs, None)
+    }
+
+    pub fn create_share_with_external(
+        &self,
+        paths: &[PathBuf],
+        ttl_secs: i64,
+        wan_ip: Option<&str>,
     ) -> Result<BrowserShareSummary, CoreError> {
         let port = self.bound_port().ok_or_else(|| {
             CoreError::InvalidConfig("Browser Share Portal is disabled in Settings".into())
@@ -194,6 +204,12 @@ impl WebPortalServer {
             .into_iter()
             .map(|addr| format!("http://{addr}/?token={token}"))
             .collect();
+        if let Some(ext_ip) = wan_ip {
+            let wan_url = format!("http://{ext_ip}:{port}/?token={token}");
+            if !urls.contains(&wan_url) {
+                urls.push(wan_url);
+            }
+        }
         if urls.is_empty() {
             urls.push(format!("http://127.0.0.1:{port}/?token={token}"));
         }
@@ -237,12 +253,19 @@ impl WebPortalServer {
         let target = parts.next().unwrap_or("/");
 
         let mut content_length: usize = 0;
+        let mut range_hdr: Option<String> = None;
         for line in lines {
             if let Some((k, v)) = line.split_once(':') {
                 if k.trim().eq_ignore_ascii_case("content-length") {
                     content_length = v.trim().parse().unwrap_or(0);
+                } else if k.trim().eq_ignore_ascii_case("range") {
+                    range_hdr = Some(v.trim().to_string());
                 }
             }
+        }
+
+        if method == "OPTIONS" {
+            return write_simple_response(&mut stream, "204 No Content", "text/plain", b"").await;
         }
 
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
@@ -320,17 +343,35 @@ impl WebPortalServer {
                     .last()
                     .unwrap_or("file.bin")
                     .replace(['"', '\r', '\n', '\\'], "_");
-                let hdr = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {meta_len}\r\nContent-Disposition: attachment; filename=\"{clean_name}\"\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
-                );
+
+                let (start, end, is_partial) = parse_http_range(range_hdr.as_deref(), meta_len);
+                if start > end || end >= meta_len && meta_len > 0 {
+                    return write_simple_response(&mut stream, "416 Range Not Satisfiable", "text/plain", b"Invalid Range").await;
+                }
+                let slice_len = if meta_len == 0 { 0 } else { end - start + 1 };
+                if start > 0 {
+                    f.seek(std::io::SeekFrom::Start(start)).await?;
+                }
+                let hdr = if is_partial && meta_len > 0 {
+                    format!(
+                        "HTTP/1.1 206 Partial Content\r\nAccess-Control-Allow-Origin: *\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{meta_len}\r\nContent-Type: application/octet-stream\r\nContent-Length: {slice_len}\r\nContent-Disposition: attachment; filename=\"{clean_name}\"\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+                    )
+                } else {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nAccept-Ranges: bytes\r\nContent-Type: application/octet-stream\r\nContent-Length: {meta_len}\r\nContent-Disposition: attachment; filename=\"{clean_name}\"\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+                    )
+                };
                 stream.write_all(hdr.as_bytes()).await?;
                 let mut io_buf = vec![0u8; STREAM_BUF_BYTES];
-                loop {
-                    let n = f.read(&mut io_buf).await?;
+                let mut remaining = slice_len;
+                while remaining > 0 {
+                    let max_r = (remaining as usize).min(io_buf.len());
+                    let n = f.read(&mut io_buf[..max_r]).await?;
                     if n == 0 {
                         break;
                     }
                     stream.write_all(&io_buf[..n]).await?;
+                    remaining -= n as u64;
                 }
                 stream.flush().await
             }
@@ -510,6 +551,29 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
+fn parse_http_range(hdr: Option<&str>, total: u64) -> (u64, u64, bool) {
+    if total == 0 {
+        return (0, 0, false);
+    }
+    let Some(raw) = hdr else {
+        return (0, total - 1, false);
+    };
+    let Some(spec) = raw.strip_prefix("bytes=") else {
+        return (0, total - 1, false);
+    };
+    let first = spec.split(',').next().unwrap_or("").trim();
+    let Some((s_str, e_str)) = first.split_once('-') else {
+        return (0, total - 1, false);
+    };
+    let start = s_str.trim().parse::<u64>().unwrap_or(0);
+    let end = if e_str.trim().is_empty() {
+        total - 1
+    } else {
+        e_str.trim().parse::<u64>().unwrap_or(total - 1).min(total - 1)
+    };
+    (start, end, true)
+}
+
 async fn write_simple_response(
     stream: &mut TcpStream,
     status: &str,
@@ -517,7 +581,7 @@ async fn write_simple_response(
     body: &[u8],
 ) -> std::io::Result<()> {
     let hdr = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(hdr.as_bytes()).await?;

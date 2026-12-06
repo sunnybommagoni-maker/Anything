@@ -23,6 +23,8 @@ import org.bouncycastle.crypto.params.KeyParameter
 import org.bouncycastle.crypto.params.X25519PrivateKeyParameters
 import org.bouncycastle.crypto.params.X25519PublicKeyParameters
 import org.bouncycastle.crypto.signers.Ed25519Signer
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
@@ -337,39 +339,53 @@ data class SessionMetadata(
     val sasCode: String,
     val pairedViaToken: Boolean,
     val expiresAtUnixMs: Long,
+    val peerListenPort: Int? = null,
 )
 
 class EncryptedSession(
     val metadata: SessionMetadata,
     input: InputStream,
     output: OutputStream,
-    private val txKey: ByteArray,
+    txKey: ByteArray,
     private val txDirPrefix: Int,
-    private val rxKey: ByteArray,
+    rxKey: ByteArray,
     private val rxDirPrefix: Int,
 ) {
-    private val reader = DataInputStream(input)
-    private val writer = DataOutputStream(output)
+    private val reader = DataInputStream(
+        if (input is BufferedInputStream) input else BufferedInputStream(input, 512 * 1024)
+    )
+    private val writer = DataOutputStream(
+        if (output is BufferedOutputStream) output else BufferedOutputStream(output, 1048576 + 8192)
+    )
+    private val txCipher = ChaCha20Poly1305()
+    private val rxCipher = ChaCha20Poly1305()
+    private val txKeyParam = KeyParameter(txKey)
+    private val rxKeyParam = KeyParameter(rxKey)
     private var txCounter: Long = 0
     private var rxCounter: Long = 0
 
     @Synchronized
     fun sendControl(msg: ControlMessage) {
-        sendPlain(FrameCodec.encodeControl(msg))
+        sendPlain(FrameCodec.encodeControl(msg), flushNow = true)
     }
 
     @Synchronized
     fun sendChunk(chunk: ChunkFrame) {
-        sendPlain(FrameCodec.encodeChunk(chunk))
+        sendPlain(FrameCodec.encodeChunk(chunk), flushNow = true)
     }
 
-    private fun sendPlain(plain: ByteArray) {
+    private fun sendPlain(plain: ByteArray, flushNow: Boolean) {
         require(System.currentTimeMillis() <= metadata.expiresAtUnixMs) { "Session expired" }
         val nonce = buildNonce(txDirPrefix, txCounter++)
-        val ct = SecurityCrypto.aeadEncrypt(txKey, nonce, plain)
+        txCipher.init(true, AEADParameters(txKeyParam, 128, nonce, "anything-aead-v1".toByteArray(StandardCharsets.US_ASCII)))
+        val ct = ByteArray(txCipher.getOutputSize(plain.size))
+        val written = txCipher.processBytes(plain, 0, plain.size, ct, 0)
+        txCipher.doFinal(ct, written)
         writer.writeInt(ct.size)
         writer.write(ct)
-        writer.flush()
+        if (flushNow) {
+            writer.flush()
+        }
     }
 
     fun recvPacket(): WirePacket {
@@ -379,7 +395,10 @@ class EncryptedSession(
         val ct = ByteArray(len)
         reader.readFully(ct)
         val nonce = buildNonce(rxDirPrefix, rxCounter++)
-        val plain = SecurityCrypto.aeadDecrypt(rxKey, nonce, ct)
+        rxCipher.init(false, AEADParameters(rxKeyParam, 128, nonce, "anything-aead-v1".toByteArray(StandardCharsets.US_ASCII)))
+        val plain = ByteArray(rxCipher.getOutputSize(ct.size))
+        val written = rxCipher.processBytes(ct, 0, ct.size, plain, 0)
+        rxCipher.doFinal(plain, written)
         return FrameCodec.decode(plain)
     }
 
@@ -393,7 +412,7 @@ class EncryptedSession(
 
 object HandshakeProtocol {
     @Serializable
-    private data class PeerInfo(val display_name: String, val platform: Platform)
+    private data class PeerInfo(val display_name: String, val platform: Platform, val listen_port: Int? = null)
 
     @Serializable
     private data class ClientHello(
@@ -429,6 +448,7 @@ object HandshakeProtocol {
         trustStore: TrustStore,
         pairing: PairingPayload? = null,
         sessionTtlSecs: Long = 8 * 3600,
+        localListenPort: Int? = null,
     ): EncryptedSession {
         val din = DataInputStream(input)
         val dout = DataOutputStream(output)
@@ -450,7 +470,7 @@ object HandshakeProtocol {
             client_nonce = clientNonce.map { it.toInt() and 0xFF },
             pairing_token_id = tid,
             pairing_proof = proofList,
-            peer_info = PeerInfo(displayName, Platform.ANDROID),
+            peer_info = PeerInfo(displayName, Platform.ANDROID, localListenPort),
         )
         val chBytes = AnythingWire.json.encodeToString(ch).toByteArray(StandardCharsets.UTF_8)
         writeHsFrame(dout, chBytes)
@@ -501,6 +521,7 @@ object HandshakeProtocol {
             sasCode = sas,
             pairedViaToken = pairing != null,
             expiresAtUnixMs = System.currentTimeMillis() + sessionTtlSecs * 1000L,
+            peerListenPort = sh.peer_info.listen_port,
         )
         return EncryptedSession(meta, input, output, c2s, 0, s2c, 1)
     }
@@ -513,6 +534,7 @@ object HandshakeProtocol {
         pairingManager: PairingTokenManager,
         trustStore: TrustStore,
         sessionTtlSecs: Long = 8 * 3600,
+        localListenPort: Int? = null,
     ): EncryptedSession {
         val din = DataInputStream(input)
         val dout = DataOutputStream(output)
@@ -550,7 +572,7 @@ object HandshakeProtocol {
             server_eph_pk = ephPk.map { it.toInt() and 0xFF },
             server_nonce = srvNonce.map { it.toInt() and 0xFF },
             transcript_sig = srvSig.map { it.toInt() and 0xFF },
-            peer_info = PeerInfo(displayName, Platform.ANDROID),
+            peer_info = PeerInfo(displayName, Platform.ANDROID, localListenPort),
         )
         writeHsFrame(dout, AnythingWire.json.encodeToString(sh).toByteArray(StandardCharsets.UTF_8))
 
@@ -576,6 +598,7 @@ object HandshakeProtocol {
             sasCode = sas,
             pairedViaToken = paired,
             expiresAtUnixMs = System.currentTimeMillis() + sessionTtlSecs * 1000L,
+            peerListenPort = ch.peer_info.listen_port,
         )
         return EncryptedSession(meta, input, output, s2c, 1, c2s, 0)
     }

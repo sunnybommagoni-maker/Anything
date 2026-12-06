@@ -225,6 +225,13 @@ private fun formatBytesSimple(b: Long): String = when {
     else -> "%.2f GB".format(b / (1024.0 * 1024.0 * 1024.0))
 }
 
+private fun formatSpeedSimple(bps: Double): String = when {
+    bps <= 0.0 -> ""
+    bps < 1024.0 -> "${bps.toInt()} B/s"
+    bps < 1024.0 * 1024.0 -> "%.1f KB/s".format(bps / 1024.0)
+    else -> "%.1f MB/s".format(bps / (1024.0 * 1024.0))
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AnythingMainScreen(app: AnythingApplication, startWithSendSheet: Boolean) {
@@ -264,6 +271,8 @@ fun AnythingMainScreen(app: AnythingApplication, startWithSendSheet: Boolean) {
     var manualPlatform by remember { mutableStateOf(Platform.WINDOWS) }
     var clipDraft by remember(sharedTextVal) { mutableStateOf(sharedTextVal ?: "") }
     var qrPayload by remember { mutableStateOf(app.issueQrUri()) }
+    var remoteTestStatus by remember { mutableStateOf<String?>(null) }
+    var testingRemote by remember { mutableStateOf(false) }
 
     val permLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -289,11 +298,7 @@ fun AnythingMainScreen(app: AnythingApplication, startWithSendSheet: Boolean) {
         }
     }
 
-    LaunchedEffect(pendingOffers.size) {
-        if (pendingOffers.isNotEmpty()) {
-            showReceiveSheet = true
-        }
-    }
+    val firstPendingOffer = pendingOffers.firstOrNull()
 
     Scaffold(
         containerColor = BgAlabaster,
@@ -544,7 +549,13 @@ fun AnythingMainScreen(app: AnythingApplication, startWithSendSheet: Boolean) {
                                     LinearProgressIndicator(progress = { frac.coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
                                     tx.error?.let { Text(it, fontSize = 12.sp, color = Color(0xFFDC2626)) }
                                     Row(horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                                        Text("${formatBytesSimple(tx.bytesTransferred)} / ${formatBytesSimple(tx.totalBytes)}", style = MaterialTheme.typography.bodySmall)
+                                        val speedLabel = formatSpeedSimple(tx.speedBps)
+                                        val detail = if (speedLabel.isNotEmpty() && tx.state == "Active") {
+                                            "${formatBytesSimple(tx.bytesTransferred)} / ${formatBytesSimple(tx.totalBytes)} · $speedLabel"
+                                        } else {
+                                            "${formatBytesSimple(tx.bytesTransferred)} / ${formatBytesSimple(tx.totalBytes)}"
+                                        }
+                                        Text(detail, style = MaterialTheme.typography.bodySmall)
                                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                             if (tx.state == "Active" && tx.isSent) {
                                                 TextButton(onClick = { app.pauseTransfer(tx.transferId) }) { Text("Cancel") }
@@ -670,17 +681,38 @@ fun AnythingMainScreen(app: AnythingApplication, startWithSendSheet: Boolean) {
                         OutlinedTextField(
                             value = draftRelay,
                             onValueChange = { draftRelay = it },
-                            label = { Text("Remote Relay WebSocket URL (ws:// or wss://)") },
-                            placeholder = { Text("wss://relay.example.org:48722") },
+                            label = { Text("Long-Distance Relay Server URL (optional)") },
+                            placeholder = { Text("ws://YOUR-PC-IP:48722") },
                             modifier = Modifier.fillMaxWidth(),
                         )
                         OutlinedTextField(
                             value = draftSig,
                             onValueChange = { draftSig = it },
-                            label = { Text("Signaling WebSocket URL (for Short Codes)") },
-                            placeholder = { Text("wss://signal.example.org:48723") },
+                            label = { Text("Long-Distance Code Server URL (optional)") },
+                            placeholder = { Text("ws://YOUR-PC-IP:48723") },
                             modifier = Modifier.fillMaxWidth(),
                         )
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            OutlinedButton(
+                                enabled = !testingRemote,
+                                onClick = {
+                                    testingRemote = true
+                                    remoteTestStatus = null
+                                    app.testRemoteConnection(draftRelay, draftSig) { res ->
+                                        testingRemote = false
+                                        remoteTestStatus = res.getOrElse { "Failed: ${it.message}" }
+                                    }
+                                },
+                            ) {
+                                Text(if (testingRemote) "Testing..." else "Test Connection")
+                            }
+                            remoteTestStatus?.let { msg ->
+                                Text(msg, fontSize = 12.sp, color = MutedSlate, modifier = Modifier.weight(1f))
+                            }
+                        }
                         Row(
                             Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -828,10 +860,51 @@ fun AnythingMainScreen(app: AnythingApplication, startWithSendSheet: Boolean) {
         }
     }
 
+    if (firstPendingOffer != null) {
+        AlertDialog(
+            onDismissRequest = {},
+            title = { Text("Incoming Transfer Request") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "${firstPendingOffer.offer.sender_name} wants to send ${firstPendingOffer.offer.items.size} item(s) (${formatBytesSimple(firstPendingOffer.offer.total_bytes)})",
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        "Verify Code (SAS): ${firstPendingOffer.sasCode}",
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 12.sp,
+                        color = VioletPrimary,
+                    )
+                    firstPendingOffer.offer.items.take(4).forEach { item ->
+                        Text("• ${item.relative_path} (${formatBytesSimple(item.size_bytes)})", fontSize = 12.sp, color = MutedSlate)
+                    }
+                    if (firstPendingOffer.offer.items.size > 4) {
+                        Text("+ ${firstPendingOffer.offer.items.size - 4} more item(s)", fontSize = 12.sp, color = MutedSlate)
+                    }
+                }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = { app.decideIncoming(firstPendingOffer.offer.transfer_id, false) }) {
+                    Text("Decline")
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    app.decideIncoming(firstPendingOffer.offer.transfer_id, true)
+                    showReceiveSheet = false
+                    currentTab = AndroidTab.Transfers
+                }) {
+                    Text("Accept & Save")
+                }
+            },
+        )
+    }
+
     if (showConnectDialog) {
         AlertDialog(
             onDismissRequest = { showConnectDialog = false },
-            title = { Text("Connect or Pair Device") },
+            title = { Text("Connect to Device") },
             text = {
                 Column(
                     modifier = Modifier.verticalScroll(rememberScrollState()),
@@ -857,7 +930,7 @@ fun AnythingMainScreen(app: AnythingApplication, startWithSendSheet: Boolean) {
                     OutlinedTextField(
                         value = codeOrUriInput,
                         onValueChange = { codeOrUriInput = it },
-                        label = { Text("Short Code (ANY-...) or anything://pair URI") },
+                        label = { Text("Paste Short Code (ANY-...) or QR Link") },
                         modifier = Modifier.fillMaxWidth(),
                     )
                     Button(
@@ -872,13 +945,13 @@ fun AnythingMainScreen(app: AnythingApplication, startWithSendSheet: Boolean) {
                             }
                         },
                         modifier = Modifier.fillMaxWidth(),
-                    ) { Text("Pair by Code / URI") }
+                    ) { Text("Connect by Code") }
 
                     HorizontalDivider()
                     OutlinedTextField(
                         value = manualAddrInput,
                         onValueChange = { manualAddrInput = it },
-                        label = { Text("Manual IP or host:48720") },
+                        label = { Text("Or Wi-Fi IP Address (e.g. 192.168.1.10)") },
                         modifier = Modifier.fillMaxWidth(),
                     )
                     OutlinedTextField(
@@ -905,7 +978,7 @@ fun AnythingMainScreen(app: AnythingApplication, startWithSendSheet: Boolean) {
                             showConnectDialog = false
                         },
                         modifier = Modifier.fillMaxWidth(),
-                    ) { Text("Add Manual Endpoint") }
+                    ) { Text("Add by IP") }
                 }
             },
             confirmButton = {

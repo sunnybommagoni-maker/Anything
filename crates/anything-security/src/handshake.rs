@@ -36,6 +36,8 @@ pub struct HandshakeConfig {
     pub pairing_credentials: Option<(String, String)>,
     /// Session lifetime in seconds (default 8 hours).
     pub session_ttl_secs: i64,
+    /// Optional listening TCP port advertised during handshake for direct return connections.
+    pub listen_port: Option<u16>,
     /// Whether to require either a valid pairing token OR an already-trusted peer.
     pub require_pairing_or_trust: bool,
 }
@@ -48,6 +50,7 @@ impl Default for HandshakeConfig {
             expected_peer_fingerprint_hex: None,
             pairing_credentials: None,
             session_ttl_secs: 8 * 3600,
+            listen_port: None,
             require_pairing_or_trust: false,
         }
     }
@@ -57,6 +60,8 @@ impl Default for HandshakeConfig {
 pub struct PeerHandshakeInfo {
     pub display_name: String,
     pub platform: Platform,
+    #[serde(default)]
+    pub listen_port: Option<u16>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -141,6 +146,7 @@ where
         peer_info: PeerHandshakeInfo {
             display_name: config.display_name.clone(),
             platform: config.platform,
+            listen_port: config.listen_port,
         },
     };
     let ch_bytes = serde_json::to_vec(&client_hello)?;
@@ -231,6 +237,7 @@ where
         peer_platform: server_hello.peer_info.platform,
         peer_public_key: server_pk,
         peer_fingerprint_hex: server_fp,
+        peer_listen_port: server_hello.peer_info.listen_port,
         sas_code: derived.sas_code,
         paired_via_token,
         is_trusted: is_trusted || paired_via_token,
@@ -365,6 +372,7 @@ where
         peer_info: PeerHandshakeInfo {
             display_name: config.display_name.clone(),
             platform: config.platform,
+            listen_port: config.listen_port,
         },
     };
     let sh_bytes = serde_json::to_vec(&server_hello)?;
@@ -406,6 +414,7 @@ where
         peer_platform: client_hello.peer_info.platform,
         peer_public_key: client_pk,
         peer_fingerprint_hex: peer_fp,
+        peer_listen_port: client_hello.peer_info.listen_port,
         sas_code: derived.sas_code,
         paired_via_token,
         is_trusted: is_trusted || paired_via_token,
@@ -439,6 +448,7 @@ async fn send_reject<S: AsyncWrite + Unpin>(
         peer_info: PeerHandshakeInfo {
             display_name: config.display_name.clone(),
             platform: config.platform,
+            listen_port: config.listen_port,
         },
     };
     let bytes = serde_json::to_vec(&sh)?;

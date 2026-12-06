@@ -90,17 +90,21 @@ class AnythingAndroidTests {
                 val sock = ss.accept()
                 srvSock = sock
                 srvSession = HandshakeProtocol.serverHandshake(
-                    sock.getInputStream(), sock.getOutputStream(), srvId, "Phone", pairingMgr, TrustStore()
+                    sock.getInputStream(), sock.getOutputStream(), srvId, "Phone", pairingMgr, TrustStore(),
+                    localListenPort = 48720,
                 )
             }
             Socket("127.0.0.1", ss.localPort).use { cliSock ->
                 val cliSession = HandshakeProtocol.clientHandshake(
-                    cliSock.getInputStream(), cliSock.getOutputStream(), cliId, "Laptop", TrustStore(), pairing
+                    cliSock.getInputStream(), cliSock.getOutputStream(), cliId, "Laptop", TrustStore(), pairing,
+                    localListenPort = 48799,
                 )
                 t.join(5000)
                 assertNotNull(srvSession)
                 assertEquals(cliSession.metadata.sasCode, srvSession!!.metadata.sasCode)
                 assertEquals(cliSession.metadata.sessionIdHex, srvSession!!.metadata.sessionIdHex)
+                assertEquals(48720, cliSession.metadata.peerListenPort)
+                assertEquals(48799, srvSession!!.metadata.peerListenPort)
 
                 val clip = ControlMessage.ClipboardPush(
                     clip_id = UUID.randomUUID().toString(),

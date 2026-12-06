@@ -209,7 +209,10 @@ class AnythingApplication : Application() {
                     launch {
                         sock.use { s ->
                             s.tcpNoDelay = true
-                            handleIncomingStream(s.getInputStream(), s.getOutputStream())
+                            s.sendBufferSize = 512 * 1024
+                            s.receiveBufferSize = 512 * 1024
+                            val remoteIp = s.inetAddress?.hostAddress
+                            handleIncomingStream(s.getInputStream(), s.getOutputStream(), remoteIp)
                         }
                     }
                 }
@@ -242,7 +245,7 @@ class AnythingApplication : Application() {
         }
     }
 
-    private fun handleIncomingStream(input: InputStream, output: OutputStream) {
+    private fun handleIncomingStream(input: InputStream, output: OutputStream, remoteIp: String? = null) {
         runCatching {
             val session = HandshakeProtocol.serverHandshake(
                 input,
@@ -251,7 +254,20 @@ class AnythingApplication : Application() {
                 deviceName.value,
                 pairingManager,
                 trustStore,
+                localListenPort = boundPort.value,
             )
+            if (remoteIp != null && !remoteIp.startsWith("127.") && !remoteIp.startsWith("169.254.")) {
+                val peerPort = session.metadata.peerListenPort ?: AnythingWire.DEFAULT_LISTEN_PORT
+                discoveryManager.upsertPeer(
+                    session.metadata.peerDeviceId,
+                    session.metadata.peerDisplayName,
+                    session.metadata.peerPlatform,
+                    session.metadata.peerFingerprintHex.take(16).uppercase(),
+                    listOf("$remoteIp:$peerPort"),
+                    "Direct",
+                    trusted = trustStore.get(session.metadata.peerDeviceId) != null,
+                )
+            }
             if (session.metadata.pairedViaToken) {
                 syncPeersList(discoveryManager.peers.value)
                 pushAlert("Paired securely with ${session.metadata.peerDisplayName}")
@@ -486,16 +502,38 @@ class AnythingApplication : Application() {
     private fun openPeerStream(peer: DiscoveredPeer): Triple<InputStream, OutputStream, () -> Unit> {
         val candidates = peer.endpoints.toList()
         var lastErr: Throwable? = null
-        for (ep in candidates) {
-            val host = ep.substringBeforeLast(':')
-            val port = ep.substringAfterLast(':').toIntOrNull() ?: AnythingWire.DEFAULT_LISTEN_PORT
+        if (candidates.isNotEmpty()) {
+            val pool = java.util.concurrent.Executors.newFixedThreadPool(minOf(candidates.size, 6))
             try {
-                val sock = Socket()
-                sock.connect(InetSocketAddress(host, port), 2500)
-                sock.tcpNoDelay = true
-                return Triple(sock.getInputStream(), sock.getOutputStream()) { runCatching { sock.close() } }
-            } catch (t: Throwable) {
-                lastErr = t
+                val ecs = java.util.concurrent.ExecutorCompletionService<Socket?>(pool)
+                for (ep in candidates) {
+                    ecs.submit {
+                        val host = ep.substringBeforeLast(':')
+                        val port = ep.substringAfterLast(':').toIntOrNull() ?: AnythingWire.DEFAULT_LISTEN_PORT
+                        val sock = Socket()
+                        try {
+                            sock.connect(InetSocketAddress(host, port), 1800)
+                            sock.tcpNoDelay = true
+                            sock.sendBufferSize = 512 * 1024
+                            sock.receiveBufferSize = 512 * 1024
+                            sock
+                        } catch (t: Throwable) {
+                            lastErr = t
+                            runCatching { sock.close() }
+                            null
+                        }
+                    }
+                }
+                for (i in candidates.indices) {
+                    val connected = runCatching { ecs.take().get() }.getOrNull()
+                    if (connected != null) {
+                        return Triple(connected.getInputStream(), connected.getOutputStream()) {
+                            runCatching { connected.close() }
+                        }
+                    }
+                }
+            } finally {
+                pool.shutdownNow()
             }
         }
         val relay = peer.relayUrl?.takeIf { it.isNotBlank() } ?: relayUrl.value.trim().takeIf { it.isNotBlank() }
@@ -503,7 +541,9 @@ class AnythingApplication : Application() {
             val conn = AndroidRelayClient.connectRoom(relay, "device:${peer.deviceId}", "initiator")
             return Triple(conn.inputStream, conn.outputStream) { conn.close() }
         }
-        throw IllegalStateException(lastErr?.message ?: "No reachable LAN endpoint or Relay URL configured for ${peer.displayName}")
+        throw IllegalStateException(
+            lastErr?.message ?: "Could not reach ${peer.displayName}. If sending to Windows, check Windows Firewall or use Relay."
+        )
     }
 
     private fun performClientHandshake(
@@ -520,6 +560,7 @@ class AnythingApplication : Application() {
             deviceName.value,
             trustStore,
             pairing,
+            localListenPort = boundPort.value,
         )
         if (consumePairingAfter && session.metadata.pairedViaToken) {
             pendingPairings.remove(peer.deviceId)
@@ -671,7 +712,7 @@ class AnythingApplication : Application() {
             val res = runCatching {
                 val (inp, out, closer) = openPeerStream(peer)
                 try {
-                    val session = performClientHandshake(peer, inp, out)
+                    val session = performClientHandshake(peer, inp, out, consumePairingAfter = false)
                     val t0 = System.nanoTime()
                     session.sendControl(ControlMessage.DiagnosticPing(1L, System.currentTimeMillis()))
                     val pkt = session.recvPacket()
@@ -721,6 +762,27 @@ class AnythingApplication : Application() {
         trustStore.revoke(deviceId)
         discoveryManager.markTrusted(deviceId, false)
         syncPeersList(discoveryManager.peers.value)
+    }
+
+    fun testRemoteConnection(relayInput: String, signalingInput: String, onDone: (Result<String>) -> Unit) {
+        appScope.launch {
+            val res = runCatching {
+                val parts = mutableListOf<String>()
+                val sig = signalingInput.trim()
+                if (sig.isNotEmpty()) {
+                    AndroidSignalingClient.lookupCode(sig, "ANY-PING-TEST")
+                    parts.add("Code server OK")
+                }
+                val rel = relayInput.trim()
+                if (rel.isNotEmpty()) {
+                    val conn = AndroidRelayClient.connectRoom(rel, "probe:${UUID.randomUUID()}", "initiator", 6000)
+                    conn.close()
+                    parts.add("Relay server OK")
+                }
+                if (parts.isEmpty()) "Enter a Relay or Code Server URL first" else parts.joinToString(" · ")
+            }
+            onDone(res)
+        }
     }
 
     fun forgetPeer(deviceId: String) {

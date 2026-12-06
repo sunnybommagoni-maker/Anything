@@ -37,11 +37,20 @@ use crate::{
     diagnostics::{DiagnosticsSnapshot, DiagnosticsSystem},
     fs_adapter::FileSystemAdapter,
     history::{HistoryStatus, TransferHistory, TransferHistoryEntry},
+    nat_upnp::{try_map_upnp_ports, UpnpResult},
     notifications::{AppNotification, NotificationKind, NotificationManager},
     platform::PlatformAdapter,
     web_portal::{BrowserShareSummary, WebPortalServer},
     CoreError,
 };
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FirewallStatus {
+    pub supported: bool,
+    pub allowed: bool,
+    pub exe_path: String,
+    pub details: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IdentitySummary {
@@ -53,6 +62,16 @@ pub struct IdentitySummary {
     pub listen_port: u16,
     pub web_portal_port: Option<u16>,
     pub local_addrs: Vec<String>,
+    #[serde(default)]
+    pub wan_ip: Option<String>,
+    #[serde(default)]
+    pub upnp_mapped: bool,
+    #[serde(default)]
+    pub firewall_allowed: bool,
+    #[serde(default)]
+    pub personal_relay_url: Option<String>,
+    #[serde(default)]
+    pub personal_signaling_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -131,6 +150,8 @@ pub struct AnythingNode {
     discovery: Arc<RwLock<Option<Arc<DiscoveryEngine>>>>,
     relay_cancel: Arc<RwLock<Option<CancellationToken>>>,
     portal_cancel: Arc<RwLock<Option<CancellationToken>>>,
+    personal_server_handles: Arc<RwLock<Vec<tokio::task::JoinHandle<()>>>>,
+    upnp_state: Arc<RwLock<UpnpResult>>,
     web_portal: Arc<WebPortalServer>,
     cancel: CancellationToken,
 }
@@ -188,6 +209,8 @@ impl AnythingNode {
             discovery: Arc::new(RwLock::new(None)),
             relay_cancel: Arc::new(RwLock::new(None)),
             portal_cancel: Arc::new(RwLock::new(None)),
+            personal_server_handles: Arc::new(RwLock::new(Vec::new())),
+            upnp_state: Arc::new(RwLock::new(UpnpResult::default())),
             web_portal,
             cancel: CancellationToken::new(),
         }))
@@ -228,8 +251,10 @@ impl AnythingNode {
         info!("Anything node {} listening on {}", self.identity.device_id(), actual_addr);
 
         self.restart_discovery_inner(&cfg, actual_addr.port()).await;
+        self.restart_personal_servers(&cfg).await;
         self.restart_relay_listener(&cfg);
         self.restart_web_portal(&cfg).await;
+        self.spawn_upnp_refresh(&cfg);
 
         // Accept incoming TCP connections.
         let node_accept = Arc::clone(self);
@@ -240,11 +265,17 @@ impl AnythingNode {
                     _ = cancel_accept.cancelled() => break,
                     accepted = listener.accept() => {
                         match accepted {
-                            Ok((tcp, _remote_addr)) => {
+                            Ok((tcp, remote_addr)) => {
                                 let _ = tcp.set_nodelay(true);
                                 let node = Arc::clone(&node_accept);
                                 tokio::spawn(async move {
-                                    if let Err(err) = node.handle_incoming_stream(TransportStream::DirectTcp(tcp)).await {
+                                    if let Err(err) = node
+                                        .handle_incoming_stream(
+                                            TransportStream::DirectTcp(tcp),
+                                            Some(remote_addr.ip()),
+                                        )
+                                        .await
+                                    {
                                         debug!("incoming peer session ended: {err}");
                                     }
                                 });
@@ -323,11 +354,136 @@ impl AnythingNode {
         });
     }
 
+    async fn restart_personal_servers(self: &Arc<Self>, cfg: &AnythingConfig) {
+        {
+            let mut guard = self
+                .personal_server_handles
+                .write()
+                .expect("personal servers lock");
+            for h in guard.drain(..) {
+                h.abort();
+            }
+        }
+        if !cfg.host_personal_relay {
+            return;
+        }
+        let mut new_handles = Vec::new();
+        match anything_relay::start_relay_server(
+            "0.0.0.0:48722",
+            anything_relay::RelayConfig::default(),
+        )
+        .await
+        {
+            Ok((addr, h)) => {
+                info!("Personal Anything Relay server running at ws://{addr}");
+                new_handles.push(h);
+            }
+            Err(e) => {
+                warn!("Personal relay server bind failed: {e}");
+                self.push_notification(
+                    NotificationKind::Warning,
+                    "Personal Relay Unavailable",
+                    format!("Could not bind port 48722: {e}"),
+                );
+            }
+        }
+        match anything_signaling::start_signaling_server(
+            "0.0.0.0:48723",
+            anything_signaling::RateLimitConfig::default(),
+        )
+        .await
+        {
+            Ok((addr, h)) => {
+                info!("Personal Anything Signaling server running at ws://{addr}");
+                new_handles.push(h);
+            }
+            Err(e) => {
+                warn!("Personal signaling server bind failed: {e}");
+                self.push_notification(
+                    NotificationKind::Warning,
+                    "Personal Signaling Unavailable",
+                    format!("Could not bind port 48723: {e}"),
+                );
+            }
+        }
+        *self
+            .personal_server_handles
+            .write()
+            .expect("personal servers lock") = new_handles;
+    }
+
+    fn effective_relay_url(&self, cfg: &AnythingConfig) -> Option<String> {
+        if let Some(u) = cfg.relay_url.clone().filter(|s| !s.trim().is_empty()) {
+            return Some(u);
+        }
+        if cfg.host_personal_relay {
+            let upnp = self.upnp_state.read().expect("upnp lock").clone();
+            if let Some(wan) = upnp.external_ip {
+                return Some(format!("ws://{wan}:48722"));
+            }
+            if let Some(lan) = local_ipv4_addrs(48722).into_iter().next() {
+                return Some(format!("ws://{lan}"));
+            }
+            return Some("ws://127.0.0.1:48722".into());
+        }
+        None
+    }
+
+    fn effective_signaling_url(&self, cfg: &AnythingConfig) -> Option<String> {
+        if let Some(u) = cfg.signaling_url.clone().filter(|s| !s.trim().is_empty()) {
+            return Some(u);
+        }
+        if cfg.host_personal_relay {
+            let upnp = self.upnp_state.read().expect("upnp lock").clone();
+            if let Some(wan) = upnp.external_ip {
+                return Some(format!("ws://{wan}:48723"));
+            }
+            if let Some(lan) = local_ipv4_addrs(48723).into_iter().next() {
+                return Some(format!("ws://{lan}"));
+            }
+            return Some("ws://127.0.0.1:48723".into());
+        }
+        None
+    }
+
+    fn spawn_upnp_refresh(self: &Arc<Self>, cfg: &AnythingConfig) {
+        if !cfg.enable_upnp {
+            *self.upnp_state.write().expect("upnp lock") = UpnpResult::default();
+            return;
+        }
+        let node = Arc::clone(self);
+        let listen_port = self.local_listen_port();
+        let portal_port = if cfg.enable_web_portal {
+            self.web_portal.bound_port().unwrap_or(cfg.web_portal_port)
+        } else {
+            0
+        };
+        let host_relay = cfg.host_personal_relay;
+        tokio::spawn(async move {
+            let mut targets: Vec<(u16, &str)> = vec![(listen_port, "Anything Share")];
+            if portal_port != 0 {
+                targets.push((portal_port, "Anything Web Portal"));
+            }
+            if host_relay {
+                targets.push((48722, "Anything Relay"));
+                targets.push((48723, "Anything Signaling"));
+            }
+            let res = try_map_upnp_ports(&targets).await;
+            if let Some(ext) = &res.external_ip {
+                info!(
+                    "UPnP router mapped external IP {} ports {:?}",
+                    ext, res.mapped_ports
+                );
+            }
+            *node.upnp_state.write().expect("upnp lock") = res;
+        });
+    }
+
     fn restart_relay_listener(self: &Arc<Self>, cfg: &AnythingConfig) {
         if let Some(prev) = self.relay_cancel.write().expect("relay cancel lock").take() {
             prev.cancel();
         }
-        let Some(relay_url) = cfg.relay_url.clone().filter(|s| !s.trim().is_empty()) else {
+        let Some(relay_url) = self.effective_relay_url(cfg) else {
             return;
         };
         let token = self.cancel.child_token();
@@ -348,7 +504,7 @@ impl AnythingNode {
                         let peer_node = Arc::clone(&node);
                         let handle = tokio::spawn(async move {
                             if let Err(err) = peer_node
-                                .handle_incoming_stream(TransportStream::Relay(relay_stream))
+                                .handle_incoming_stream(TransportStream::Relay(relay_stream), None)
                                 .await
                             {
                                 debug!("relay incoming session ended: {err}");
@@ -408,6 +564,14 @@ impl AnythingNode {
         if let Some(disc) = self.discovery.read().expect("discovery lock").as_ref() {
             disc.shutdown();
         }
+        for h in self
+            .personal_server_handles
+            .write()
+            .expect("personal servers lock")
+            .drain(..)
+        {
+            h.abort();
+        }
     }
 
     pub fn local_listen_port(&self) -> u16 {
@@ -425,6 +589,16 @@ impl AnythingNode {
         if addrs.is_empty() {
             addrs.push(format!("127.0.0.1:{port}"));
         }
+        let upnp = self.upnp_state.read().expect("upnp lock").clone();
+        let fw = check_windows_firewall();
+        let (personal_relay_url, personal_signaling_url) = if cfg.host_personal_relay {
+            (
+                self.effective_relay_url(&cfg),
+                self.effective_signaling_url(&cfg),
+            )
+        } else {
+            (None, None)
+        };
         IdentitySummary {
             device_id: self.identity.device_id().to_string(),
             display_name: cfg.device_name,
@@ -434,24 +608,33 @@ impl AnythingNode {
             listen_port: port,
             web_portal_port: self.web_portal.bound_port(),
             local_addrs: addrs,
+            wan_ip: upnp.external_ip,
+            upnp_mapped: !upnp.mapped_ports.is_empty(),
+            firewall_allowed: fw.allowed,
+            personal_relay_url,
+            personal_signaling_url,
         }
     }
 
     /// Generates an ephemeral QR pairing URI & short code without exposing long-term private keys.
     pub fn create_pairing_qr(&self, ttl_secs: i64) -> Result<IssuedPairing, CoreError> {
+        let cfg = self.config.read().expect("config lock").clone();
         let summary = self.identity_summary();
-        let relay_url = self
-            .config
-            .read()
-            .expect("config lock")
-            .relay_url
-            .clone()
-            .filter(|s| !s.trim().is_empty());
+        let relay_url = self.effective_relay_url(&cfg);
+        let mut addrs = summary.local_addrs;
+        if summary.upnp_mapped {
+            if let Some(wan) = summary.wan_ip {
+                let wan_ep = format!("{wan}:{}", summary.listen_port);
+                if !addrs.contains(&wan_ep) {
+                    addrs.push(wan_ep);
+                }
+            }
+        }
         let issued = self.pairing_manager.issue_pairing(
             &self.identity,
             &summary.display_name,
             summary.platform,
-            summary.local_addrs,
+            addrs,
             relay_url,
             ttl_secs,
         )?;
@@ -463,18 +646,17 @@ impl AnythingNode {
     pub async fn create_remote_share(&self, ttl_secs: i64) -> Result<RemoteShareInfo, CoreError> {
         let issued = self.create_pairing_qr(ttl_secs)?;
         let cfg = self.config.read().expect("config lock").clone();
-        let has_relay = cfg
-            .relay_url
-            .as_deref()
-            .map(|s| !s.trim().is_empty())
-            .unwrap_or(false);
+        let has_relay = self.effective_relay_url(&cfg).is_some();
         let mut registered_with_signaling = false;
-        if let Some(sig_url) = cfg.signaling_url.as_deref().filter(|s| !s.trim().is_empty()) {
+        if let Some(sig_url) = self.effective_signaling_url(&cfg) {
             let client = SignalingClient::new();
-            client
-                .register_code(sig_url, &issued.payload.short_code, &issued.qr_uri, ttl_secs)
-                .await?;
-            registered_with_signaling = true;
+            if client
+                .register_code(&sig_url, &issued.payload.short_code, &issued.qr_uri, ttl_secs)
+                .await
+                .is_ok()
+            {
+                registered_with_signaling = true;
+            }
         }
         Ok(RemoteShareInfo {
             qr_uri: issued.qr_uri,
@@ -494,19 +676,13 @@ impl AnythingNode {
             return self.pair_with_uri(trimmed);
         }
         let norm = anything_protocol::normalize_short_code(trimmed);
-        let sig_url = self
-            .config
-            .read()
-            .expect("config lock")
-            .signaling_url
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| {
-                CoreError::InvalidConfig(
-                    "Set a Signaling WebSocket URL in Settings to connect with a short code across networks, or paste the full anything://pair?... URI."
-                        .into(),
-                )
-            })?;
+        let cfg = self.config.read().expect("config lock").clone();
+        let sig_url = self.effective_signaling_url(&cfg).ok_or_else(|| {
+            CoreError::InvalidConfig(
+                "No Code Server (Signaling URL) configured. Paste the full anything://pair?... link or set a Signaling URL / enable Host Relay."
+                    .into(),
+            )
+        })?;
         let uri = SignalingClient::new()
             .lookup_code(&sig_url, &norm)
             .await?
@@ -525,7 +701,14 @@ impl AnythingNode {
         paths: Vec<PathBuf>,
         ttl_secs: i64,
     ) -> Result<BrowserShareSummary, CoreError> {
-        self.web_portal.create_share(&paths, ttl_secs)
+        let upnp = self.upnp_state.read().expect("upnp lock").clone();
+        let wan_ip = if upnp.mapped_ports.contains(&self.web_portal.bound_port().unwrap_or(0)) {
+            upnp.external_ip.as_deref().map(|s| s.to_string())
+        } else {
+            None
+        };
+        self.web_portal
+            .create_share_with_external(&paths, ttl_secs, wan_ip.as_deref())
     }
 
     /// Parses a scanned/pasted `anything://pair?...` URI, registers the peer device, and
@@ -605,18 +788,20 @@ impl AnythingNode {
         let relay_stream = client
             .connect_room(relay_ws_url, room_id, "responder")
             .await?;
-        self.handle_incoming_stream(TransportStream::Relay(relay_stream))
+        self.handle_incoming_stream(TransportStream::Relay(relay_stream), None)
             .await
     }
 
     async fn handle_incoming_stream(
         self: &Arc<Self>,
         stream: TransportStream,
+        remote_ip: Option<std::net::IpAddr>,
     ) -> Result<(), CoreError> {
         let cfg = self.config.read().expect("config lock").clone();
         let hs_cfg = HandshakeConfig {
             display_name: cfg.device_name.clone(),
             platform: PlatformAdapter::current_platform(),
+            listen_port: Some(self.local_listen_port()),
             require_pairing_or_trust: false,
             ..Default::default()
         };
@@ -640,6 +825,28 @@ impl AnythingNode {
         let _ = self
             .trust_store
             .mark_connected(&session.metadata.peer_device_id);
+        if let Some(ip) = remote_ip {
+            if !ip.is_loopback() && !ip.is_unspecified() {
+                let peer_port = session
+                    .metadata
+                    .peer_listen_port
+                    .unwrap_or(anything_protocol::DEFAULT_LISTEN_PORT);
+                let ann = DeviceAnnouncement {
+                    protocol_version: PROTOCOL_VERSION,
+                    device_id: session.metadata.peer_device_id.clone(),
+                    display_name: session.metadata.peer_display_name.clone(),
+                    platform: session.metadata.peer_platform,
+                    listen_port: peer_port,
+                    fingerprint_short: session.metadata.peer_fingerprint_hex[..16.min(session.metadata.peer_fingerprint_hex.len())].to_ascii_uppercase(),
+                    capabilities: PlatformAdapter::device_capabilities(),
+                };
+                let _ = self.device_manager.upsert_discovery(
+                    &ann,
+                    vec![format!("{ip}:{peer_port}")],
+                    anything_device::EndpointSource::Manual,
+                );
+            }
+        }
         self.device_manager.set_status(
             &session.metadata.peer_device_id,
             DeviceStatus::Connected,
@@ -1108,7 +1315,7 @@ impl AnythingNode {
                 .unwrap_or(0),
             Some(link.diagnostics.rtt_ms),
         )
-        .min(cfg.chunk_size.max(anything_protocol::MIN_CHUNK_SIZE));
+        .max(cfg.chunk_size.min(anything_protocol::MAX_CHUNK_SIZE));
 
         let offer = match prepare_offer_items(transfer_id, &paths, chunk_sz).await {
             Ok(o) => o,
@@ -1485,6 +1692,7 @@ impl AnythingNode {
             platform: PlatformAdapter::current_platform(),
             expected_peer_fingerprint_hex: pairing.as_ref().map(|p| p.fingerprint_hex.clone()),
             pairing_credentials: pairing.map(|p| (p.token_id, p.secret_b64)),
+            listen_port: Some(self.local_listen_port()),
             ..Default::default()
         }
     }
@@ -1614,7 +1822,19 @@ impl AnythingNode {
             self.restart_discovery_inner(&updated, self.local_listen_port())
                 .await;
         }
-        if prev.relay_url != updated.relay_url
+        if prev.host_personal_relay != updated.host_personal_relay
+            && self.bound_addr.read().expect("bound addr lock").is_some()
+        {
+            self.restart_personal_servers(&updated).await;
+            self.spawn_upnp_refresh(&updated);
+        } else if (prev.enable_upnp != updated.enable_upnp
+            || prev.enable_web_portal != updated.enable_web_portal
+            || prev.web_portal_port != updated.web_portal_port)
+            && self.bound_addr.read().expect("bound addr lock").is_some()
+        {
+            self.spawn_upnp_refresh(&updated);
+        }
+        if (prev.relay_url != updated.relay_url || prev.host_personal_relay != updated.host_personal_relay)
             && self.bound_addr.read().expect("bound addr lock").is_some()
         {
             self.restart_relay_listener(&updated);
@@ -1630,6 +1850,44 @@ impl AnythingNode {
         }
 
         Ok(updated)
+    }
+
+    pub async fn test_remote_servers(
+        &self,
+        relay_url: Option<String>,
+        signaling_url: Option<String>,
+    ) -> Result<String, CoreError> {
+        let mut results = Vec::new();
+        if let Some(sig) = signaling_url.filter(|s| !s.trim().is_empty()) {
+            let client = SignalingClient::new();
+            match client.lookup_code(&sig, "ANY-PING-TEST").await {
+                Ok(_) => results.push("Signaling server reachable".to_string()),
+                Err(e) => return Err(CoreError::Transport(e)),
+            }
+        }
+        if let Some(rel) = relay_url.filter(|s| !s.trim().is_empty()) {
+            let client = RelayClient::new();
+            let probe_room = format!("probe:{}", Uuid::new_v4().simple());
+            match tokio::time::timeout(
+                Duration::from_secs(6),
+                client.connect_room(&rel, &probe_room, "initiator"),
+            )
+            .await
+            {
+                Ok(Ok(_)) => results.push("Relay server reachable".to_string()),
+                Ok(Err(e)) => return Err(CoreError::Transport(e)),
+                Err(_) => {
+                    return Err(CoreError::InvalidConfig(
+                        "Relay connection timed out (check URL, firewall, or port 48722)".into(),
+                    ))
+                }
+            }
+        }
+        if results.is_empty() {
+            Ok("Enter a Relay or Signaling URL first (or enable Host Long-Distance Server).".into())
+        } else {
+            Ok(results.join(" · "))
+        }
     }
 
     pub fn diagnostics(&self) -> DiagnosticsSnapshot {
@@ -1712,3 +1970,78 @@ fn apply_start_on_boot(enabled: bool) {
 
 #[cfg(not(target_os = "windows"))]
 fn apply_start_on_boot(_enabled: bool) {}
+
+#[cfg(target_os = "windows")]
+pub fn check_windows_firewall() -> FirewallStatus {
+    let exe_path = std::env::current_exe()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let out = std::process::Command::new("netsh")
+        .args(["advfirewall", "firewall", "show", "rule", "name=Anything Universal Share"])
+        .output();
+    match out {
+        Ok(o) if o.status.success() => {
+            let txt = String::from_utf8_lossy(&o.stdout);
+            let allowed = txt.contains("Enabled:")
+                && txt.contains("Yes")
+                && (exe_path.is_empty() || txt.to_ascii_lowercase().contains(&exe_path.to_ascii_lowercase()));
+            FirewallStatus {
+                supported: true,
+                allowed,
+                exe_path,
+                details: if allowed {
+                    "Windows Firewall allows incoming transfers & browser portal.".into()
+                } else {
+                    "Firewall rule missing or points to an older exe path.".into()
+                },
+            }
+        }
+        _ => FirewallStatus {
+            supported: true,
+            allowed: false,
+            exe_path,
+            details: "No inbound rule found for Anything (ports 48720-48724). Click Allow Firewall.".into(),
+        },
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn check_windows_firewall() -> FirewallStatus {
+    FirewallStatus {
+        supported: false,
+        allowed: true,
+        exe_path: String::new(),
+        details: "Firewall check not required on this OS.".into(),
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn allow_windows_firewall() -> Result<FirewallStatus, CoreError> {
+    let exe = std::env::current_exe()?;
+    let exe_str = exe.to_string_lossy().to_string();
+    let script = format!(
+        "netsh advfirewall firewall delete rule name=\"Anything Universal Share\" >nul 2>&1 & \
+         netsh advfirewall firewall delete rule name=\"Anything Ports\" >nul 2>&1 & \
+         netsh advfirewall firewall add rule name=\"Anything Universal Share\" dir=in action=allow program=\"{exe_str}\" enable=yes profile=any & \
+         netsh advfirewall firewall add rule name=\"Anything Ports\" dir=in action=allow protocol=TCP localport=48720,48722,48723,48724 enable=yes profile=any & \
+         netsh advfirewall firewall add rule name=\"Anything Ports UDP\" dir=in action=allow protocol=UDP localport=48721 enable=yes profile=any"
+    );
+    let ps_cmd = format!(
+        "Start-Process -FilePath 'cmd.exe' -Verb RunAs -Wait -ArgumentList '/c','{}'",
+        script.replace('\'', "''")
+    );
+    let status = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_cmd])
+        .status()?;
+    if !status.success() {
+        return Err(CoreError::PermissionDenied(
+            "Windows Firewall elevation prompt was canceled or failed".into(),
+        ));
+    }
+    Ok(check_windows_firewall())
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn allow_windows_firewall() -> Result<FirewallStatus, CoreError> {
+    Ok(check_windows_firewall())
+}

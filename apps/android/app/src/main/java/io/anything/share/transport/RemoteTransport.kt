@@ -67,7 +67,7 @@ class RelayTunnelConnection(
     }
 
     val outputStream: OutputStream = object : OutputStream() {
-        private var buf = ByteArray(65536)
+        private var buf = ByteArray(1048576 + 16384)
         private var count = 0
 
         override fun write(b: Int) {
@@ -119,7 +119,7 @@ object AndroidRelayClient {
 
     fun connectRoom(relayWsUrl: String, roomId: String, role: String, timeoutMs: Long = 15_000): RelayTunnelConnection {
         val readyFuture = CompletableFuture<RelayTunnelConnection>()
-        val queue = ArrayBlockingQueue<ByteArray>(128)
+        val queue = ArrayBlockingQueue<ByteArray>(256)
         var connRef: RelayTunnelConnection? = null
 
         val req = Request.Builder().url(relayWsUrl.trim()).build()

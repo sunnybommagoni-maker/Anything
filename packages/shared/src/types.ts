@@ -56,6 +56,13 @@ export interface DeviceRecord {
   rtt_ms?: number | null;
 }
 
+export interface FirewallStatus {
+  supported: boolean;
+  allowed: boolean;
+  exe_path: string;
+  details: string;
+}
+
 export interface IdentitySummary {
   device_id: string;
   display_name: string;
@@ -65,6 +72,11 @@ export interface IdentitySummary {
   listen_port: number;
   web_portal_port?: number | null;
   local_addrs: string[];
+  wan_ip?: string | null;
+  upnp_mapped?: boolean;
+  firewall_allowed?: boolean;
+  personal_relay_url?: string | null;
+  personal_signaling_url?: string | null;
 }
 
 export interface RemoteShareInfo {
@@ -264,6 +276,8 @@ export interface AnythingConfig {
   enable_udp_beacon: boolean;
   enable_web_portal: boolean;
   web_portal_port: number;
+  enable_upnp?: boolean;
+  host_personal_relay?: boolean;
   relay_url?: string | null;
   signaling_url?: string | null;
   auto_accept_trusted: boolean;
