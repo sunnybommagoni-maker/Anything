@@ -84,8 +84,13 @@ export const App: React.FC = () => {
   );
 
   const roomShareUrl = useMemo(() => {
-    const base = typeof window !== "undefined" ? window.location.origin : "https://anything.local";
-    return `${base}/?room=${encodeURIComponent(roomId)}&sig=${encodeURIComponent(signalingUrl)}`;
+    const origin =
+      typeof window !== "undefined" &&
+      window.location.origin &&
+      window.location.origin !== "null"
+        ? window.location.origin
+        : "https://anything.local";
+    return `${origin}/?room=${encodeURIComponent(roomId)}&sig=${encodeURIComponent(signalingUrl)}`;
   }, [roomId, signalingUrl]);
 
   const buildIceServers = (): RTCIceServer[] => {
