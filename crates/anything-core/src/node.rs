@@ -1974,17 +1974,30 @@ fn apply_start_on_boot(_enabled: bool) {}
 #[cfg(target_os = "windows")]
 pub fn check_windows_firewall() -> FirewallStatus {
     let exe_path = std::env::current_exe()
-        .map(|p| p.to_string_lossy().to_string())
+        .map(|p| {
+            let s = p.to_string_lossy().to_string();
+            s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+        })
         .unwrap_or_default();
     let out = std::process::Command::new("netsh")
-        .args(["advfirewall", "firewall", "show", "rule", "name=Anything Universal Share"])
+        .args([
+            "advfirewall",
+            "firewall",
+            "show",
+            "rule",
+            "name=Anything Universal Share",
+            "verbose",
+        ])
         .output();
     match out {
         Ok(o) if o.status.success() => {
             let txt = String::from_utf8_lossy(&o.stdout);
             let allowed = txt.contains("Enabled:")
                 && txt.contains("Yes")
-                && (exe_path.is_empty() || txt.to_ascii_lowercase().contains(&exe_path.to_ascii_lowercase()));
+                && (exe_path.is_empty()
+                    || txt
+                        .to_ascii_lowercase()
+                        .contains(&exe_path.to_ascii_lowercase()));
             FirewallStatus {
                 supported: true,
                 allowed,
@@ -1992,7 +2005,7 @@ pub fn check_windows_firewall() -> FirewallStatus {
                 details: if allowed {
                     "Windows Firewall allows incoming transfers & browser portal.".into()
                 } else {
-                    "Firewall rule missing or points to an older exe path.".into()
+                    "Click Fix Firewall Now to update rule for this app location.".into()
                 },
             }
         }
@@ -2000,7 +2013,7 @@ pub fn check_windows_firewall() -> FirewallStatus {
             supported: true,
             allowed: false,
             exe_path,
-            details: "No inbound rule found for Anything (ports 48720-48724). Click Allow Firewall.".into(),
+            details: "No inbound rule found for Anything (ports 48720-48724). Click Fix Firewall Now.".into(),
         },
     }
 }
@@ -2018,21 +2031,29 @@ pub fn check_windows_firewall() -> FirewallStatus {
 #[cfg(target_os = "windows")]
 pub fn allow_windows_firewall() -> Result<FirewallStatus, CoreError> {
     let exe = std::env::current_exe()?;
-    let exe_str = exe.to_string_lossy().to_string();
-    let script = format!(
-        "netsh advfirewall firewall delete rule name=\"Anything Universal Share\" >nul 2>&1 & \
-         netsh advfirewall firewall delete rule name=\"Anything Ports\" >nul 2>&1 & \
-         netsh advfirewall firewall add rule name=\"Anything Universal Share\" dir=in action=allow program=\"{exe_str}\" enable=yes profile=any & \
-         netsh advfirewall firewall add rule name=\"Anything Ports\" dir=in action=allow protocol=TCP localport=48720,48722,48723,48724 enable=yes profile=any & \
-         netsh advfirewall firewall add rule name=\"Anything Ports UDP\" dir=in action=allow protocol=UDP localport=48721 enable=yes profile=any"
+    let raw_exe = exe.to_string_lossy().to_string();
+    let exe_str = raw_exe.strip_prefix(r"\\?\").unwrap_or(&raw_exe).to_string();
+    let bat_path = std::env::temp_dir().join("anything_firewall_setup.cmd");
+    let bat_contents = format!(
+        "@echo off\r\n\
+         netsh advfirewall firewall delete rule name=\"Anything Universal Share\" >nul 2>&1\r\n\
+         netsh advfirewall firewall delete rule name=\"Anything Ports\" >nul 2>&1\r\n\
+         netsh advfirewall firewall delete rule name=\"Anything Ports UDP\" >nul 2>&1\r\n\
+         netsh advfirewall firewall add rule name=\"Anything Universal Share\" dir=in action=allow program=\"{exe_str}\" enable=yes profile=any >nul\r\n\
+         netsh advfirewall firewall add rule name=\"Anything Ports\" dir=in action=allow protocol=TCP localport=48720,48722,48723,48724 enable=yes profile=any >nul\r\n\
+         netsh advfirewall firewall add rule name=\"Anything Ports UDP\" dir=in action=allow protocol=UDP localport=48721 enable=yes profile=any >nul\r\n"
     );
+    std::fs::write(&bat_path, bat_contents)?;
+    let bat_str = bat_path.to_string_lossy().to_string();
     let ps_cmd = format!(
-        "Start-Process -FilePath 'cmd.exe' -Verb RunAs -Wait -ArgumentList '/c','{}'",
-        script.replace('\'', "''")
+        "Start-Process -FilePath 'cmd.exe' -Verb RunAs -WindowStyle Hidden -Wait -ArgumentList '/c','{}'",
+        bat_str.replace('\'', "''")
     );
     let status = std::process::Command::new("powershell")
         .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_cmd])
-        .status()?;
+        .status();
+    let _ = std::fs::remove_file(&bat_path);
+    let status = status?;
     if !status.success() {
         return Err(CoreError::PermissionDenied(
             "Windows Firewall elevation prompt was canceled or failed".into(),

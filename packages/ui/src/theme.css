@@ -50,7 +50,7 @@
   --any-danger-soft: rgba(248, 113, 113, 0.16);
   --any-shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.35);
   --any-shadow-md: 0 14px 36px rgba(0, 0, 0, 0.5);
-  --any-gradient-send: linear-gradient(135deg, #c788ff 0%, #7a00d1 100%);
+  --any-gradient-send: linear-gradient(135deg, #8b3dff 0%, #6700b3 100%);
 }
 
 * {

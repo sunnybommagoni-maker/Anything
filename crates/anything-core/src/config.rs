@@ -95,7 +95,7 @@ impl AnythingConfig {
             max_concurrent_transfers: 3,
             notifications_enabled: true,
             start_on_boot: false,
-            theme: ThemePreference::System,
+            theme: ThemePreference::Light,
             session_scope: None,
         }
     }

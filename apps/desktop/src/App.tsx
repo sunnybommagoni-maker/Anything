@@ -363,11 +363,9 @@ export const App: React.FC<{ bridge: AnythingDesktopBridge }> = ({ bridge }) => 
       setFirewallStatus(fw);
       const id = await bridge.getIdentity();
       setIdentity(id);
-      setStatusBanner(
-        fw.allowed
-          ? "Windows Firewall updated — phone-to-laptop & browser links are now allowed!"
-          : `Firewall notice: ${fw.details}`
-      );
+      if (fw.allowed) {
+        setStatusBanner("Windows Firewall updated — phone-to-laptop & browser links are now allowed!");
+      }
     } catch (e) {
       setStatusBanner(String(e));
     }
@@ -563,12 +561,12 @@ export const App: React.FC<{ bridge: AnythingDesktopBridge }> = ({ bridge }) => 
           }}
         />
 
-        <div style={{ position: "relative", maxWidth: 860, margin: "0 auto", padding: "24px 28px 36px" }}>
+        <div style={{ position: "relative", maxWidth: 860, margin: "0 auto", padding: "16px 24px 20px" }}>
           {!bridge.isNative && (
             <Card
-              padding="9px 14px"
+              padding="8px 12px"
               style={{
-                marginBottom: 14,
+                marginBottom: 10,
                 background: "var(--any-warning-soft)",
                 borderColor: "transparent",
                 fontSize: 12.5,
@@ -580,22 +578,21 @@ export const App: React.FC<{ bridge: AnythingDesktopBridge }> = ({ bridge }) => 
 
           {bridge.isNative && ((firewallStatus?.supported && !firewallStatus.allowed) || identity?.firewall_allowed === false) && (
             <Card
-              padding="11px 14px"
+              padding="8px 12px"
               style={{
-                marginBottom: 14,
+                marginBottom: 10,
                 background: "var(--any-warning-soft)",
                 borderColor: "transparent",
                 display: "flex",
                 alignItems: "center",
                 justifyContent: "space-between",
-                gap: 12,
+                gap: 10,
                 flexWrap: "wrap",
               }}
             >
-              <div style={{ fontSize: 12.5 }}>
-                <strong>Windows Firewall may block phone-to-laptop sending &amp; Browser Links.</strong>{" "}
-                Click to allow incoming local and remote transfers automatically.
-              </div>
+              <span style={{ fontSize: 12.5 }}>
+                <strong>Windows Firewall:</strong> Allow inbound transfers so phones &amp; Browser Links can connect.
+              </span>
               <Button size="sm" variant="primary" onClick={() => void handleFixFirewall()}>
                 <ShieldCheck size={14} /> Fix Firewall Now
               </Button>
@@ -604,15 +601,15 @@ export const App: React.FC<{ bridge: AnythingDesktopBridge }> = ({ bridge }) => 
 
           {statusBanner && (
             <Card
-              padding="10px 14px"
+              padding="8px 12px"
               style={{
-                marginBottom: 14,
+                marginBottom: 10,
                 display: "flex",
                 alignItems: "center",
                 justifyContent: "space-between",
               }}
             >
-              <span style={{ fontSize: 13 }}>{statusBanner}</span>
+              <span style={{ fontSize: 12.5 }}>{statusBanner}</span>
               <Button size="sm" variant="ghost" onClick={() => setStatusBanner(null)}>
                 Dismiss
               </Button>
@@ -621,15 +618,15 @@ export const App: React.FC<{ bridge: AnythingDesktopBridge }> = ({ bridge }) => 
 
           {/* HOME TAB matching reference UI */}
           {tab === "home" && (
-            <div style={{ display: "grid", gap: 22 }}>
-              <div style={{ textAlign: "center", paddingTop: 6 }}>
-                <div style={{ display: "inline-flex", justifyContent: "center", marginBottom: 10 }}>
-                  <AnythingLogo size={52} />
+            <div style={{ display: "grid", gap: 14 }}>
+              <div style={{ textAlign: "center", paddingTop: 2 }}>
+                <div style={{ display: "inline-flex", justifyContent: "center", marginBottom: 6 }}>
+                  <AnythingLogo size={46} />
                 </div>
-                <h1 style={{ margin: 0, fontSize: 28, fontWeight: 800, letterSpacing: "-0.03em" }}>
+                <h1 style={{ margin: 0, fontSize: 25, fontWeight: 800, letterSpacing: "-0.03em" }}>
                   Anything
                 </h1>
-                <p style={{ margin: "3px 0 0", fontSize: 14, color: "var(--any-text-secondary)" }}>
+                <p style={{ margin: "2px 0 0", fontSize: 13.5, color: "var(--any-text-secondary)" }}>
                   Share anything. With any device.
                 </p>
               </div>
