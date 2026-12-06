@@ -1,0 +1,29 @@
+[package]
+name = "anything-e2e-tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anything-core = { path = "../crates/anything-core" }
+anything-device = { path = "../crates/anything-device" }
+anything-discovery = { path = "../crates/anything-discovery" }
+anything-protocol = { path = "../crates/anything-protocol" }
+anything-relay = { path = "../services/relay" }
+anything-security = { path = "../crates/anything-security" }
+anything-signaling = { path = "../services/signaling" }
+anything-transfer = { path = "../crates/anything-transfer" }
+anything-transport = { path = "../crates/anything-transport" }
+blake3.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tokio-util.workspace = true
+uuid.workspace = true
+
+[[test]]
+name = "e2e_suite"
+path = "src/e2e_suite.rs"

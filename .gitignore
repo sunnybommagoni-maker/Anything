@@ -1,0 +1,40 @@
+# Rust / Cargo
+target/
+Cargo.lock
+**/*.rs.bk
+
+# Node / Frontend / Vite
+node_modules/
+dist/
+dist-ssr/
+*.local
+.vite/
+*.tsbuildinfo
+
+# Tauri
+apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/gen/schemas/
+
+# Android / Gradle / IntelliJ
+.gradle/
+apps/android/.gradle/
+apps/android/build/
+apps/android/app/build/
+apps/android/local.properties
+*.iml
+.idea/
+*.apk
+!releases/**/*.apk
+*.aab
+*.keystore
+*.jks
+*.pfx
+*.p12
+signing.properties
+
+# Runtime / Test artifacts
+.anything-dev/
+*.anything.part
+*.log
+.DS_Store
+Thumbs.db

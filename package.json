@@ -1,0 +1,31 @@
+{
+  "name": "anything-workspace",
+  "version": "0.1.0",
+  "private": true,
+  "author": "Yaswanth.B",
+  "license": "MIT",
+  "repository": "https://github.com/sunnybommagoni-maker/Anything",
+  "workspaces": [
+    "packages/shared",
+    "packages/ui",
+    "apps/desktop",
+    "apps/web"
+  ],
+  "scripts": {
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "test": "npm run test --workspaces --if-present",
+    "build": "npm run build --workspaces --if-present"
+  },
+  "devDependencies": {
+    "@testing-library/jest-dom": "^6.6.3",
+    "@testing-library/react": "^16.3.0",
+    "@types/node": "^22.13.4",
+    "@types/react": "^19.0.10",
+    "@types/react-dom": "^19.0.4",
+    "@vitejs/plugin-react": "^4.3.4",
+    "jsdom": "^26.0.0",
+    "typescript": "^5.7.3",
+    "vite": "^6.1.1",
+    "vitest": "^3.0.7"
+  }
+}

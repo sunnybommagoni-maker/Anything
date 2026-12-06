@@ -1,0 +1,71 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/anything-protocol",
+    "crates/anything-security",
+    "crates/anything-device",
+    "crates/anything-discovery",
+    "crates/anything-transport",
+    "crates/anything-transfer",
+    "crates/anything-core",
+    "crates/anything-ffi",
+    "services/signaling",
+    "services/relay",
+    "tests",
+]
+exclude = [
+    "apps/desktop/src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Yaswanth.B"]
+repository = "https://github.com/sunnybommagoni-maker/Anything"
+
+[workspace.dependencies]
+anyhow = "1.0"
+async-trait = "0.1"
+base64 = "0.22"
+blake3 = "1.5"
+bytes = "1.9"
+chacha20poly1305 = "0.10"
+chrono = { version = "0.4", features = ["serde"] }
+ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+fs2 = "0.4"
+futures-util = "0.3"
+hex = "0.4"
+hkdf = "0.12"
+hmac = "0.12"
+if-addrs = "0.15"
+mdns-sd = "0.22"
+rand = "0.8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+subtle = "2.6"
+tempfile = "3.14"
+thiserror = "2.0"
+tokio = { version = "1.43", features = ["full"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
+tokio-util = "0.7"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2.5"
+uuid = { version = "1.11", features = ["v4", "serde"] }
+walkdir = "2.5"
+x25519-dalek = { version = "2.0", features = ["static_secrets"] }
+zeroize = { version = "1.8", features = ["derive"] }
+
+[profile.dev.package.blake3]
+opt-level = 2
+
+[profile.dev.package.chacha20poly1305]
+opt-level = 2
+
+[profile.dev.package.chacha20]
+opt-level = 2
+
+[profile.dev.package.poly1305]
+opt-level = 2

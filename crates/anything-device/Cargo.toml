@@ -1,0 +1,12 @@
+[package]
+name = "anything-device"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anything-protocol = { path = "../anything-protocol" }
+anything-security = { path = "../anything-security" }
+chrono.workspace = true
+serde.workspace = true
+thiserror.workspace = true

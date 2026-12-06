@@ -1,0 +1,29 @@
+[package]
+name = "anything-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+anything-device = { path = "../anything-device" }
+anything-discovery = { path = "../anything-discovery" }
+anything-protocol = { path = "../anything-protocol" }
+anything-security = { path = "../anything-security" }
+anything-transfer = { path = "../anything-transfer" }
+anything-transport = { path = "../anything-transport" }
+chrono.workspace = true
+fs2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+uuid.workspace = true
+walkdir.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

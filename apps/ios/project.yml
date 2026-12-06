@@ -1,0 +1,33 @@
+name: AnythingiOS
+options:
+  bundleIdPrefix: io.anything
+  deploymentTarget:
+    iOS: "16.0"
+packages:
+  AnythingKit:
+    path: .
+targets:
+  AnythingiOS:
+    type: application
+    platform: iOS
+    sources:
+      - Sources/AnythingApp
+    dependencies:
+      - package: AnythingKit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.anything.share
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        INFOPLIST_FILE: Sources/AnythingApp/Info.plist
+        CODE_SIGN_STYLE: Automatic
+    info:
+      path: Sources/AnythingApp/Info.plist
+      properties:
+        CFBundleDisplayName: Anything
+        NSLocalNetworkUsageDescription: Anything discovers nearby devices on Wi-Fi for private peer-to-peer file sharing.
+        NSBonjourServices:
+          - _anything._tcp
+        NSCameraUsageDescription: Anything scans temporary QR pairing codes shown on nearby devices.
+        NSPhotoLibraryUsageDescription: Anything lets you select photos and videos to send to nearby devices.
+        UILaunchScreen: {}
